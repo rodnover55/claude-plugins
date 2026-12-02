@@ -11,7 +11,6 @@ import os
 import subprocess
 import sys
 import time
-import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -46,15 +45,12 @@ class Server:
         env = dict(os.environ, XDG_DATA_HOME=str(work / "data"), XDG_CONFIG_HOME=str(work / "config"),
                    CLAUDE_CONFIG_DIR=str(work / "claude"), LIVE_COMMENTS_LIMITS_POLL="0")
         self.proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), str(port)], env=env,
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
-        for _ in range(100):
-            try:
-                self.get("/api/info")
-                return
-            except (urllib.error.URLError, ConnectionError):
-                time.sleep(0.1)
-        self.close()
-        raise RuntimeError("the test server did not start")
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+        # The server prints its address once it listens on the port.
+        line = self.proc.stdout.readline().decode("utf-8", "replace")
+        if not line.startswith(self.origin):
+            self.close()
+            raise RuntimeError(f"the test server did not start: {line.strip() or 'no output'}")
 
     def request(self, method, path, data=None):
         body = json.dumps(data).encode("utf-8") if data is not None else None
@@ -70,24 +66,38 @@ class Server:
         return self.request("POST", path, data or {})
 
     def close(self):
-        self.proc.terminate()
-        try:
-            self.proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-            self.proc.wait()
+        """Stops the server at once: its storage is thrown away with the work directory."""
+        self.proc.kill()
+        self.proc.wait()
+        self.proc.stdout.close()
 
 
 def serve(port):
-    """Runs the server of skills/start on port; the status bars of the pages
-    are updated every second instead of every minute."""
+    """Runs the server of skills/start on port. The status bar of a session
+    is built at once, inside the request that needs it: when a page of the
+    session polls the server for the first time and when data are sent to
+    the session's status line; the thread that builds the bars on its own
+    does not run, so a bar changes only by the tests."""
     sys.path.insert(0, str(START))
     import cm
     import statusfeed
     cm.PORT = port
     cm.ORIGIN = f"http://{cm.HOST}:{port}"
-    statusfeed.TICK = 0.2
-    statusfeed.UPDATE_EVERY = 1
+    seen, sent = statusfeed.Feed.page_seen, statusfeed.Feed.statusline
+
+    def page_seen(feed, sid):
+        seen(feed, sid)
+        if sid not in feed.updated:
+            feed.updated[sid] = time.time()
+            feed.update(sid)
+
+    def statusline(feed, sid, data):
+        sent(feed, sid, data)
+        feed.update(sid)
+
+    statusfeed.Feed.start = lambda feed: None
+    statusfeed.Feed.page_seen = page_seen
+    statusfeed.Feed.statusline = statusline
     return cm.cmd_serve(None)
 
 

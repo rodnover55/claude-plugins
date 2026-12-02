@@ -149,12 +149,12 @@
     }
 
     function getJson(url) {
-      return fetch(url, { cache: "no-store" }).then(function (r) {
+      return lc.track(fetch(url, { cache: "no-store" }).then(function (r) {
         return r.json().then(function (d) {
           if (!r.ok) throw new Error(d.error || "HTTP " + r.status);
           return d;
         });
-      });
+      }));
     }
 
     function keyOf(path, side) {
@@ -1052,7 +1052,7 @@
         } else if (key && fileOf(t.anchor.file) && folded[key] !== false) {
           // The topic is in a collapsed file: the file expands, scrolling happens after rendering.
           setFold(key, false);
-          setTimeout(lc.render);
+          lc.later(lc.render, 0);
         } else {
           focusTopic = null;
           focusLast = false;
@@ -1331,8 +1331,8 @@
 
     var selTimer = null;
     document.addEventListener("selectionchange", function () {
-      clearTimeout(selTimer);
-      selTimer = setTimeout(showBar, 120);
+      lc.cancel(selTimer);
+      selTimer = lc.later(showBar, 120);
     });
     // Ctrl+P (⌘P), as in VS Code, opens and closes the file list, by the
     // physical key, so it works in any keyboard layout; Esc closes it.

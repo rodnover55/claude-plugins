@@ -43,6 +43,13 @@ The default session is CLAUDE_CODE_SESSION_ID.
                                 -f — the decision from FILE
     cm.py close ID              close the topic without a decision at the
                                 user's request
+    cm.py applied ID [-f FILE] [--failed]
+                                mark the resolved topic of the "Apply
+                                resolved" plan applied, with the report of
+                                what was done (Markdown from FILE or stdin)
+                                as a reply in it; --failed — the item was not
+                                carried out: the report says why, and the
+                                topic stays resolved and leaves the plan
     cm.py ask -f FILE           top-level topics on behalf of Claude: questions
                                 the user decides
     cm.py chat -f FILE          top-level topics on behalf of the user: the
@@ -146,11 +153,11 @@ PORT = 8765
 ORIGIN = f"http://{HOST}:{PORT}"
 # The address of an image of a session in the text of a message: 1 — the session, 2 — the name.
 IMAGE_URL = re.compile(re.escape(ORIGIN) + r"/api/([A-Za-z0-9_-]{1,80})/images/(i[0-9a-f]{1,40}\.(?:png|jpg|gif|webp|avif|svg))")
-VERSION = 40
+VERSION = 41
 STATIC = {"app.js": "text/javascript", "app.css": "text/css", "diff.js": "text/javascript",
           "embed.js": "text/javascript", "embed.css": "text/css"}
 SAFE_ID = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
-STATE_NAME = {"open": "open", "resolved": "resolved", "closed": "closed"}
+STATE_NAME = {"open": "open", "resolved": "resolved", "applied": "applied", "closed": "closed"}
 # The line of the embed.js script of a session that embed writes into a page:
 # a script of 127.0.0.1 with data-session, its attributes in any order and on
 # any lines, taking whole lines — a template that trims whitespace may glue it
@@ -189,18 +196,30 @@ def title_of(t):
 
 
 def read_auto_apply(path):
-    """Returns auto-apply recorded in file path: True — on, False — off, None
-    — no file. An empty file, the mark of earlier versions, means on."""
+    """Returns auto-apply recorded in file path: "all" — the resolved ones
+    apply when no open questions are left, "each" — each decision applies as
+    soon as it is recorded, "off", None — no file. An empty file, the mark of
+    earlier versions, means "all"."""
     try:
-        return path.read_text(encoding="utf-8").strip() != "off"
+        text = path.read_text(encoding="utf-8").strip()
     except FileNotFoundError:
         return None
+    return text if text in ("off", "each") else "all"
 
 
-def write_auto_apply(path, on):
-    """Records auto-apply on or off in file path."""
+def write_auto_apply(path, mode):
+    """Records auto-apply mode (see read_auto_apply) in file path; "all" is
+    written as "on", which earlier versions read too."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("on" if on else "off", encoding="utf-8")
+    path.write_text("on" if mode == "all" else mode, encoding="utf-8")
+
+
+def auto_apply_mode(s):
+    """Returns the auto-apply of session s that the session's next discussion
+    and new sessions take: auto-apply turned on for one time is off."""
+    if not s.get("autoApply") or s.get("autoApplyOnce"):
+        return "off"
+    return "each" if s.get("autoApplyEach") else "all"
 
 
 def answered(t):
@@ -219,8 +238,9 @@ def pending(t):
     Claude; the user's decision of Resolve is a part of the request. Result:
     tid — the topic; since — the time of the oldest waiting item; questions —
     ids of unanswered messages; resolve — whether the user requested the
-    decision; carryOut — whether an unanswered message was sent by "Reply
-    and carry out now". A resolved or closed topic gives None.
+    decision; apply — whether by "Resolve and apply"; carryOut — whether an
+    unanswered message was sent by "Reply and carry out now". A resolved or
+    closed topic gives None.
     """
     if t["state"] != "open":
         return None
@@ -232,7 +252,8 @@ def pending(t):
         return None
     since = min([m["created"] for m in waiting] + ([req] if req else []))
     return {"tid": t["id"], "since": since, "questions": [m["id"] for m in waiting],
-            "resolve": bool(req), "carryOut": any(m.get("carryOut") for m in waiting)}
+            "resolve": bool(req), "apply": bool(req and t.get("resolveApply")),
+            "carryOut": any(m.get("carryOut") for m in waiting)}
 
 
 def open_on_desktop(path):
@@ -375,9 +396,24 @@ def upgrade_session(s):
     The "declined" state of earlier versions is the "closed" state. A closed
     topic of earlier versions keeps no decision. An open topic with a
     recorded decision of earlier versions is resolved, and the message about
-    its decision comes into its parent's discussion."""
+    its decision comes into its parent's discussion. The plans of "Apply
+    resolved" of earlier versions (applied) removed their branches from the
+    discussion and waited for Claude with the topics: the topics come back
+    into the discussion, and their resolved ones are in the plan (plans)."""
+    if "applied" in s:
+        plans = s.setdefault("plans", [])
+        for a in s.pop("applied") or []:
+            back = a.get("topics") or []
+            s.setdefault("topics", []).extend(back)
+            ids = [t["id"] for t in back if t.get("state") == "resolved"]
+            for t in back:
+                if t["id"] in ids:
+                    t["applying"] = a["id"]
+            if ids:
+                plans.append({"id": a["id"], "created": a.get("created") or now(),
+                              "by": "all" if a.get("auto") else "button", "ids": ids})
     topics = s.get("topics") or []
-    for t in topics + [x for a in s.get("applied") or [] for x in a.get("topics") or []]:
+    for t in topics:
         if t.pop("resolveAuto", False):
             t["resolveRequested"] = None
         if t.get("state") == "declined":
@@ -443,7 +479,7 @@ class Store:
         self.deleted.add(sid)
         if s:
             self.save(s)
-            write_auto_apply(KEPT_AUTO_APPLY / sid, bool(s.get("autoApply")) and not s.get("autoApplyOnce"))
+            write_auto_apply(KEPT_AUTO_APPLY / sid, auto_apply_mode(s))
         path = DATA / (sid + ".json")
         if path.exists():
             (DATA / "deleted").mkdir(exist_ok=True)
@@ -491,7 +527,7 @@ class Store:
     def public(self, s):
         sid = s["session"]
         w = self.working.get(sid)
-        return {**s, "applied": len(s.get("applied") or []), "queue": [p["tid"] for p in self.queue(s)],
+        return {**s, "plans": len(s.get("plans") or []), "queue": [p["tid"] for p in self.queue(s)],
                 "working": {"tid": w["tid"], "resolve": w["resolve"], "carryOut": w.get("carryOut", False)}
                 if w else None,
                 "listening": self.listening.get(sid, 0) > 0, "status": self.status.get(sid), "now": now()}
@@ -522,28 +558,75 @@ class Store:
             if w["tid"] == t["id"]:
                 del self.working[sid]
 
-    def apply(self, s, auto=False):
-        """"Apply resolved": removes the finished branches from the discussion
-        and queues them for Claude to carry out the plan; branches with open
-        topics stay whole. auto — applied by auto-apply. Returns the number
-        of applied decisions; without resolved topics in finished branches
-        changes nothing and returns 0. Does not save the session."""
-        done = finished(s["topics"])
-        n = sum(t["state"] == "resolved" for t in done)
-        if not n:
+    def apply(self, s, by="button", todo=None):
+        """"Apply resolved": queues for Claude the plan of the resolved
+        topics todo that no plan has yet, by default of the finished
+        branches. The topics stay in the discussion, resolved and marked with
+        the plan (applying), until Claude marks each one applied; the others
+        wait. by — what made the plan: "button" — the "Apply resolved"
+        button, "all" — auto-apply when no open topics are left, "each" —
+        auto-apply of each decision, "resolve" — "Resolve and apply". Returns
+        the number of decisions in the plan; without such topics changes
+        nothing and returns 0. Does not save the session."""
+        todo = [t for t in (finished(s["topics"]) if todo is None else todo)
+                if t["state"] == "resolved" and not t.get("applying")]
+        if not todo:
             return 0
-        ids = {t["id"] for t in done}
-        s["topics"] = [t for t in s["topics"] if t["id"] not in ids]
-        s.setdefault("applied", []).append({"id": new_id("a"), "created": now(), "auto": auto, "topics": done})
-        return n
+        plan = {"id": new_id("a"), "created": now(), "by": by, "ids": [t["id"] for t in todo]}
+        for t in todo:
+            t.update(applying=plan["id"], updated=now())
+        s.setdefault("plans", []).append(plan)
+        return len(todo)
+
+    @staticmethod
+    def unplan(s, t):
+        """Takes topic t out of its plan of "Apply resolved": a plan left
+        without topics is no longer given to Claude."""
+        t["applying"] = None
+        for plan in s.get("plans") or []:
+            if t["id"] in plan["ids"]:
+                plan["ids"].remove(t["id"])
+        s["plans"] = [p for p in s.get("plans") or [] if p["ids"]]
+
+    def removable(self, s, t):
+        """Whether topic t can be deleted: it is applied or closed, and so
+        are all its subquestions at any depth."""
+        return t["state"] in ("applied", "closed") and all(self.removable(s, k) for k in self.children(s, t["id"]))
+
+    def remove(self, s, roots):
+        """Deletes topics roots with all their subquestions from the discussion
+        and returns the ids of the deleted topics. Does not save the session."""
+        gone = set()
+
+        def walk(t):
+            gone.add(t["id"])
+            for k in self.children(s, t["id"]):
+                walk(k)
+        for t in roots:
+            walk(t)
+        ids = [t["id"] for t in s["topics"] if t["id"] in gone]
+        s["topics"] = [t for t in s["topics"] if t["id"] not in gone]
+        return ids
+
+    def thread(self, s, t):
+        """Returns the thread of topic t that "Resolve and apply" hands: t and
+        its resolved subquestions at any depth that no plan has yet, except
+        those under an open subquestion, which is still discussed."""
+        out = [t] if t["state"] == "resolved" and not t.get("applying") else []
+        for k in self.children(s, t["id"]):
+            if k["state"] != "open":
+                out += self.thread(s, k)
+        return out
 
     def auto_apply(self, s):
-        """Auto-apply: if the user turned it on, no open topics are left and
-        at least one is resolved, applies the resolved ones. Auto-apply stays
-        on until cancelled, and the one turned on for one time turns off.
-        Returns True if the resolved ones were applied. Does not save the
-        session."""
-        if not s.get("autoApply") or any(t["state"] == "open" for t in s["topics"]) or not self.apply(s, auto=True):
+        """Auto-apply when all questions are resolved: if the user turned it
+        on, no open topics are left and at least one is resolved, applies the
+        resolved ones. Auto-apply stays on until cancelled, and the one turned
+        on for one time turns off. Auto-apply of each decision applies them
+        in act_decision. Returns True if the resolved ones were applied. Does
+        not save the session."""
+        if not s.get("autoApply") or s.get("autoApplyEach") or any(t["state"] == "open" for t in s["topics"]) \
+                or not self.apply(s, by="all"):
             return False
         s["autoApplied"] = now()
         if s.get("autoApplyOnce"):
@@ -1077,14 +1160,19 @@ def make_handler(store, feed):
             store.save(s)
             try:
                 store.cond.wait_for(lambda: sid not in store.sessions or not s.get("connected")
-                                    or bool(s.get("applied")) or bool(store.queue(s)), timeout=timeout)
+                                    or bool(s.get("plans")) or bool(store.queue(s)), timeout=timeout)
                 gone = sid not in store.sessions
                 off = not gone and not s.get("connected")
-                batch = s["applied"].pop(0) if not gone and not off and s.get("applied") else None
+                batch = s["plans"].pop(0) if not gone and not off and s.get("plans") else None
                 tasks = [] if gone or off or batch else store.queue(s)
                 task = tasks[0] if tasks else None
                 if task:
                     store.working[sid] = task
+                    # Claude takes the topic anew: what it did on it before is finished.
+                    taken = store.topic(s, task["tid"])
+                    taken.pop("resolveCancelled", None)
+                    if task["resolve"]:
+                        taken["resolveTaken"] = True
             finally:
                 store.listening[sid] -= 1
                 s["lastSeen"] = now()
@@ -1229,6 +1317,8 @@ def make_handler(store, feed):
                     self.apply_session(parts[2])
                 elif len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "auto-apply":
                     self.auto_apply_session(parts[2], data)
+                elif len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "delete-done":
+                    self.delete_done(parts[2])
                 elif len(parts) == 3 and parts[0] == "api" and parts[2] == "statusline":
                     self.set_statusline(parts[1], data)
                 elif len(parts) == 3 and parts[0] == "api" and parts[2] == "activity":
@@ -1299,11 +1389,10 @@ def make_handler(store, feed):
                 # A new discussion of the session inherits auto-apply from the
                 # previous one, and a new session takes the last one the user chose.
                 kept = KEPT_AUTO_APPLY / sid
-                on = read_auto_apply(kept)
-                if on is None:
-                    on = bool(read_auto_apply(AUTO_APPLY_DEFAULT))
+                mode = read_auto_apply(kept) or read_auto_apply(AUTO_APPLY_DEFAULT) or "off"
                 s = store.sessions[sid] = {"session": sid, "created": now(), "rev": 0, "topics": [],
-                                           "autoApply": now() if on else None}
+                                           "autoApply": now() if mode != "off" else None,
+                                           "autoApplyEach": mode == "each"}
                 kept.unlink(missing_ok=True)
             s.update(label=data.get("label") or s.get("label") or sid[:8], connected=True, ended=False,
                      lastSeen=now())
@@ -1381,17 +1470,34 @@ def make_handler(store, feed):
 
         def apply_session(self, sid):
             """The "Apply resolved" button: Store.apply; at least one resolved
-            topic in a finished branch is needed."""
+            topic without a plan in a finished branch is needed."""
             s = store.sessions.get(sid)
             if not s:
                 self.fail(*store.missing(sid))
                 return
             n = store.apply(s)
             if not n:
-                self.fail("no resolved questions in branches without open ones — nothing to apply", 409)
+                self.fail("no resolved questions to apply in branches without open ones — nothing to apply", 409)
                 return
             store.save(s)
-            self.send_json({"applied": n, "left": len(s["topics"]), "listening": store.listening.get(sid, 0) > 0})
+            self.send_json({"applied": n, "listening": store.listening.get(sid, 0) > 0})
+
+        def delete_done(self, sid):
+            """The "Clean up" button: deletes every applied or closed topic
+            whose subquestions at any depth are all applied or closed too,
+            together with them, whatever the state of its parent. Responds
+            with the ids of the deleted topics."""
+            s = store.sessions.get(sid)
+            if not s:
+                self.fail(*store.missing(sid))
+                return
+            roots = [t for t in s["topics"] if store.removable(s, t)]
+            if not roots:
+                self.fail("no applied or closed questions without unfinished subquestions — nothing deleted", 409)
+                return
+            ids = store.remove(s, roots)
+            store.save(s)
+            self.send_json({"deleted": ids})
 
         def auto_apply_session(self, sid, data):
             """The menu of the "Apply resolved" button: {on: true} turns on
@@ -1402,17 +1508,25 @@ def make_handler(store, feed):
             existing sessions keep theirs. {on: true, once: true} turns
             auto-apply on for one time: it turns off after the resolved ones
             are applied. Neither this choice nor its cancelling becomes the
-            auto-apply of new sessions."""
+            auto-apply of new sessions. {on: true, each: true} turns on
+            auto-apply of each decision: every decision Claude records is
+            applied at once, as by "Resolve and apply", without waiting for the
+            other questions; the resolved ones without a plan are applied when
+            it is turned on. This choice becomes the auto-apply of new sessions
+            too."""
             s = store.sessions.get(sid)
             if not s:
                 self.fail(*store.missing(sid))
                 return
-            once = bool(data.get("on") and data.get("once"))
-            if not once and (data.get("on") or not s.get("autoApplyOnce")):
-                write_auto_apply(AUTO_APPLY_DEFAULT, bool(data.get("on")))
-            s["autoApply"] = now() if data.get("on") else None
+            on = bool(data.get("on"))
+            once = on and bool(data.get("once"))
+            each = on and not once and bool(data.get("each"))
+            if not once and (on or not s.get("autoApplyOnce")):
+                write_auto_apply(AUTO_APPLY_DEFAULT, "each" if each else "all" if on else "off")
+            s["autoApply"] = now() if on else None
             s["autoApplyOnce"] = once
-            applied = store.auto_apply(s)
+            s["autoApplyEach"] = each
+            applied = bool(store.apply(s, by="each", todo=s["topics"])) if each else store.auto_apply(s)
             store.save(s)
             self.send_json({"autoApply": s["autoApply"], "applied": applied,
                             "listening": store.listening.get(sid, 0) > 0})
@@ -1557,15 +1671,54 @@ def make_handler(store, feed):
             """The user's request to record the decision of the topic,
             whatever the states of its subquestions. With text — the user's
             decision: it comes into the topic as a user message of kind
-            resolve, and Claude phrases the plan item from it."""
+            resolve, and Claude phrases the plan item from it. With apply —
+            "Resolve and apply": once recorded, the decision goes to Claude
+            for execution at once, without waiting for "Apply resolved"."""
             if not self.need_unrequested(t):
                 return
             t["resolveRequested"] = now()
+            t.pop("resolveTaken", None)
+            if data.get("apply"):
+                t["resolveApply"] = True
+            else:
+                t.pop("resolveApply", None)
             text = (data.get("text") or "").strip()
             if text:
                 t["messages"].append({"id": new_id("m"), "author": "user", "kind": "resolve", "text": text,
                                       "created": t["resolveRequested"]})
             self.done(s, t)
+
+        def act_unresolve(self, s, t, data):
+            """Cancels Resolve while it waits for Claude: the topic is open
+            as before the press, and the user's decision of the request
+            leaves the discussion; the response has its text (text) for the
+            reply field. If Claude has already taken the request from wait
+            (resolveTaken), its decision is refused once (resolveCancelled),
+            and the page no longer shows Claude recording it."""
+            req = t.get("resolveRequested")
+            if t["state"] == "resolved":
+                self.fail("Claude has already recorded the decision — nothing changed; “Reopen” revokes it", 409)
+                return
+            if not self.need_open(t):
+                return
+            if not req:
+                self.fail("Resolve is not requested — nothing changed", 409)
+                return
+            own = next((m for m in t["messages"] if m.get("kind") == "resolve" and m["created"] == req), None)
+            if own:
+                t["messages"].remove(own)
+            t["resolveRequested"] = None
+            t.pop("resolveApply", None)
+            if t.pop("resolveTaken", None):
+                t["resolveCancelled"] = now()
+            sid = s["session"]
+            work = store.working.get(sid)
+            if work and work["tid"] == t["id"] and work["resolve"]:
+                if work["questions"]:
+                    work["resolve"] = False
+                else:
+                    del store.working[sid]
+            self.done(s, t, {"text": own["text"] if own else ""})
 
         def act_close(self, s, t, data):
             """Closes the topic without a decision; unavailable while Resolve
@@ -1587,12 +1740,15 @@ def make_handler(store, feed):
         def act_reopen(self, s, t, data):
             """Opens a resolved or closed topic again, whatever the state of
             its parent. For a resolved topic the previous decision in its
-            discussion and in the parent's discussion is marked revoked, and
-            the user message "Decision revoked" comes into the topic; for a
-            closed topic the user message "Reopened" comes into it. The
-            message awaits Claude's reply."""
-            if t["state"] == "open":
-                self.fail("only a resolved or closed question can be reopened, this one is open", 409)
+            discussion and in the parent's discussion is marked revoked, the
+            topic leaves the plan of "Apply resolved" it is in, and the user
+            message "Decision revoked" comes into the topic; for a closed
+            topic the user message "Reopened" comes into it. The message
+            awaits Claude's reply. An applied topic is not reopened: its
+            decision is carried out."""
+            if t["state"] not in ("resolved", "closed"):
+                self.fail(f"only a resolved or closed question can be reopened, this one is {STATE_NAME[t['state']]}",
+                          409)
                 return
             if t["state"] == "closed":
                 t["messages"].append({"id": new_id("m"), "author": "user", "kind": "reopened", "created": now(),
@@ -1611,8 +1767,23 @@ def make_handler(store, feed):
                 p["updated"] = now()
             t["messages"].append({"id": new_id("m"), "author": "user", "kind": "reopen", "created": now(),
                                   "text": f"Decision revoked: {t['decision']}"})
+            store.unplan(s, t)
             t.update(state="open", decision=None, closed=None)
             self.done(s, t)
+
+        def act_delete(self, s, t, data):
+            """Deletes an applied or closed topic from the discussion together
+            with its subquestions, which must all be applied or closed too.
+            Responds with the ids of the deleted topics."""
+            if t["state"] not in ("applied", "closed"):
+                self.fail(f"only an applied or closed question is deleted, this one is {STATE_NAME[t['state']]}", 409)
+                return
+            if not store.removable(s, t):
+                self.fail("the question has subquestions that are neither applied nor closed — nothing deleted", 409)
+                return
+            ids = store.remove(s, [t])
+            store.save(s)
+            self.send_json({"deleted": ids})
 
         # ---- Claude actions
 
@@ -1647,13 +1818,26 @@ def make_handler(store, feed):
         def act_decision(self, s, t, data):
             """Records the decision and resolves the topic, whatever the
             states of its subquestions. The message about the decision comes
-            into the parent's discussion, whatever the parent's state."""
+            into the parent's discussion, whatever the parent's state. Refused
+            once when the user cancelled Resolve that Claude had taken. After
+            "Resolve and apply" or with auto-apply of each decision the topic's
+            thread (see Store.thread) goes into a plan at once: the response
+            has its maker (applying, see Store.apply) and the number of its
+            decisions (planned)."""
             decision = (data.get("decision") or "").strip()
             if not decision:
                 self.fail("empty decision", 400)
                 return
             if not self.need_open(t):
                 return
+            if t.pop("resolveCancelled", None):
+                store.save(s)
+                self.fail("the user cancelled Resolve while you were recording the decision — the topic stays open, "
+                          "nothing changed", 409)
+                return
+            t.pop("resolveTaken", None)
+            by = "resolve" if t.pop("resolveApply", None) and t.get("resolveRequested") else \
+                "each" if s.get("autoApply") and s.get("autoApplyEach") else None
             t["messages"].append({"id": new_id("m"), "author": "claude", "kind": "decision", "text": decision,
                                   "created": now(), "answers": (pending(t) or {}).get("questions", [])})
             t.update(state="resolved", decision=decision, closed=now(), resolveRequested=None, inWork=False)
@@ -1664,7 +1848,36 @@ def make_handler(store, feed):
             if parent:
                 parent["messages"].append(subdecision(t))
                 parent["updated"] = now()
-            self.done(s, t, {"autoApplied": store.auto_apply(s)})
+            planned = store.apply(s, by=by, todo=store.thread(s, t)) if by else 0
+            self.done(s, t, {"autoApplied": store.auto_apply(s), "applying": by if planned else None,
+                             "planned": planned})
+
+        def act_applied(self, s, t, data):
+            """Claude's report on the decision of a resolved topic of the plan
+            of "Apply resolved": the reply about what was done comes into the
+            topic, and the topic becomes applied. With failed — the item was
+            not carried out: the reply says why, and the topic stays resolved
+            and leaves the plan, so "Apply resolved" hands it again."""
+            text = (data.get("text") or "").strip()
+            if not text:
+                self.fail("empty report: say what was done, or with --failed why it was not", 400)
+                return
+            if t["state"] == "open":
+                self.fail("topic open: the user reopened it, its decision is revoked — nothing changed", 409)
+                return
+            if t["state"] != "resolved":
+                self.fail(f"topic {STATE_NAME[t['state']]} — nothing changed", 409)
+                return
+            if not t.get("applying"):
+                self.fail("the topic's decision is not in a plan of “Apply resolved” — nothing changed", 409)
+                return
+            failed = bool(data.get("failed"))
+            t["messages"].append({"id": new_id("m"), "author": "claude", "kind": "notApplied" if failed else "applied",
+                                  "text": text, "created": now(), "answers": []})
+            store.unplan(s, t)
+            if not failed:
+                t["state"] = "applied"
+            self.done(s, t)
 
         def act_branch(self, s, t, data):
             """Opens subquestions of a topic: one or more questions after the
@@ -1851,7 +2064,8 @@ def format_topic(topics, t, task=None, hints=True):
         p = by.get(p["parent"])
     fresh = len(t["messages"]) == 1 and t["messages"][0]["author"] == "user"
     out = [f"topic: {t['id']} · {STATE_NAME[t['state']]}" + (" · new" if fresh and hints else "") +
-           (" · in progress by Claude" if t["state"] == "open" and t.get("inWork") else ""),
+           (" · in progress by Claude" if t["state"] == "open" and t.get("inWork") else "") +
+           (" · in the plan of “Apply resolved”" if t["state"] == "resolved" and t.get("applying") else ""),
            "path: " + " › ".join(f"“{title_of(x)}”" for x in reversed(chain))]
     if hints and not t.get("title"):
         out.append("no title: set it with reply --title or branch --title")
@@ -1865,11 +2079,11 @@ def format_topic(topics, t, task=None, hints=True):
         out += [f"{name}: {a[k]}" for k, name in (("page", "page"), ("path", "section")) if a.get(k)]
         out += [f"anchor: #{a['anchor']}"] if a.get("anchor") else []
         out.append(f"quote: “{a.get('quote')}”")
-    if t["state"] == "resolved":
+    if t["state"] in ("resolved", "applied"):
         out.append(f"decision: {t['decision']}")
     kinds = {"decision": " · decision", "subdecision": " · subquestion decision", "branch": " · subquestions",
              "reopen": " · decision revoked", "reopened": " · reopened", "resolve": " · decision with Resolve",
-             "closed": " · closed"}
+             "closed": " · closed", "applied": " · decision applied", "notApplied": " · decision not applied"}
     for m in t["messages"]:
         who = "Claude" if m["author"] == "claude" else "User"
         kind = kinds.get(m.get("kind"), "") + (" (revoked)" if m.get("revoked") else "") + \
@@ -1886,14 +2100,24 @@ def format_topic(topics, t, task=None, hints=True):
         out += ["", "subquestions:"]
         for k in kids:
             out.append(f"- {k['id']} “{title_of(k)}” · {STATE_NAME[k['state']]}" +
-                       (f": {k['decision']}" if k["state"] == "resolved" else ""))
+                       (f": {k['decision']}" if k["state"] in ("resolved", "applied") else ""))
     if task and task["resolve"]:
         own = next((m for m in t["messages"] if m.get("kind") == "resolve" and m["created"] == t["resolveRequested"]),
                    None)
-        out += ["", f"--- the user pressed Resolve with the decision below, phrase the plan item from it · "
-                    f"{t['resolveRequested']}  ← RECORD DECISION", own["text"]] if own else \
-            ["", f"--- the user pressed Resolve · {t['resolveRequested']}  ← RECORD DECISION"]
+        button = "Resolve and apply" if task.get("apply") else "Resolve"
+        then = " · the decision goes into a plan at once" if task.get("apply") else ""
+        out += ["", f"--- the user pressed {button} with the decision below, phrase the plan item from it · "
+                    f"{t['resolveRequested']}{then}  ← RECORD DECISION", own["text"]] if own else \
+            ["", f"--- the user pressed {button} · {t['resolveRequested']}{then}  ← RECORD DECISION"]
     return "\n".join(out)
+
+
+def flag_of(t):
+    """Returns the mark of topic t in the trees of show and of the dumps
+    besides [WAITING]: Claude works on it or carries out its decision."""
+    if t["state"] == "open" and t.get("inWork"):
+        return " [IN PROGRESS]"
+    return " [IN THE PLAN]" if t["state"] == "resolved" and t.get("applying") else ""
 
 
 def finished(topics):
@@ -1910,11 +2134,20 @@ def finished(topics):
     return [x for x in topics if root(x) not in unfinished]
 
 
-def level(topics, parent):
-    """Returns the topics from topics at level parent; without parent — the
-    topics whose parent is not among topics."""
+def level(topics, parent, context=()):
+    """Returns the topics from topics at level parent: whose nearest ancestor
+    among topics is parent, the ancestors being found through the other
+    topics of the session context; without parent — the topics without an
+    ancestor among topics."""
     ids = {x["id"] for x in topics}
-    return [x for x in topics if (x["parent"] if x["parent"] in ids else None) == parent]
+    by = {x["id"]: x for x in (*context, *topics)}
+
+    def up(x):
+        p = x["parent"]
+        while p and p not in ids:
+            p = by[p]["parent"] if p in by else None
+        return p
+    return [x for x in topics if up(x) == parent]
 
 
 def dump(topics, context=()):
@@ -1924,10 +2157,9 @@ def dump(topics, context=()):
     out, order = ["tree:"], []
 
     def walk(parent, depth):
-        for t in sorted(level(topics, parent), key=lambda x: x["created"]):
+        for t in sorted(level(topics, parent, context), key=lambda x: x["created"]):
             order.append(t)
-            flag = " [WAITING]" if pending(t) else \
-                " [IN PROGRESS]" if t["state"] == "open" and t.get("inWork") else ""
+            flag = " [WAITING]" if pending(t) else flag_of(t)
             out.append(f"{'  ' * depth}- {t['id']} [{STATE_NAME[t['state']]}]{flag} {title_of(t)}")
             walk(t["id"], depth + 1)
 
@@ -1949,27 +2181,42 @@ def format_session(s, why, todo=""):
 
 def format_apply(res):
     """Returns the text for Claude about applying the resolved ones — by the
-    "Apply resolved" button or by auto-apply — from the next response: the
-    order to carry out the plan, the plan from the decisions of the removed
-    branches and every removed topic in full."""
-    done = res["apply"]["topics"]
-    why = ("No open questions are left, and auto-apply, turned on by the user in the "
-           "“Apply resolved” menu, fired" if res["apply"].get("auto") else "The user pressed “Apply resolved”")
+    "Apply resolved" button, by auto-apply or by "Resolve and apply" — from
+    the next response: the order to carry out the plan and to mark its
+    questions applied, the plan from the decisions of its topics and every
+    topic of the plan in full."""
+    plan = res["apply"]
+    ids = set(plan["ids"])
+    todo = [t for t in res["topics"] if t["id"] in ids]
+    rest_of = [t for t in res["topics"] if t["id"] not in ids]
+    # Plans of earlier versions have auto instead of by.
+    by = plan.get("by") or ("all" if plan.get("auto") else "button")
+    why = {"all": "No open questions are left, and auto-apply, turned on by the user in the “Apply resolved” menu, "
+                  "fired",
+           "each": "Auto-apply of each decision, turned on by the user in the “Apply resolved” menu, applies the "
+                   "decision right after it was recorded",
+           "resolve": f"The user pressed “Resolve and apply” on the question “{title_of(todo[0])}”" if todo else
+                      "The user pressed “Resolve and apply”"}.get(by, "The user pressed “Apply resolved”")
+    rest = "Branches with open questions wait in the discussion" if by in ("button", "all") else \
+        "Do not wait for the other questions: they stay in the discussion"
     return "\n".join([f"{why} in the discussion “{res.get('label')}”: carry out the plan. "
-                      "Branches whose questions are all resolved or closed are removed from the discussion; below is "
-                      "their only copy. Branches with open questions stay in the discussion; the session is connected.",
-                      "", "plan:", *format_plan(plan_of(done)), "", "removed questions:",
-                      *dump(done, res["topics"])])
+                      "Its questions stay in the discussion, resolved and marked [IN THE PLAN]: as soon as an item "
+                      "is carried out, mark its question applied with the report of what was done — cm.py applied "
+                      f"<id> -f <file>; an item that is not carried out — with --failed and the reason. {rest}; "
+                      "the session is connected.",
+                      "", "plan:", *format_plan(plan_of(todo, context=rest_of)), "", "questions of the plan:",
+                      *dump(todo, rest_of)])
 
 
-def plan_of(topics, parent=None):
+def plan_of(topics, parent=None, context=()):
     """Returns plan items from the decisions of topics at level parent (see
-    level): a list of pairs (resolved topic, its subitems) in topic order.
-    Decisions of subquestions of an unresolved topic rise to its level."""
+    level, context): a list of pairs (resolved or applied topic, its
+    subitems) in topic order. Decisions of subquestions of a topic without a
+    decision rise to its level."""
     items = []
-    for t in level(topics, parent):
-        sub = plan_of(topics, t["id"])
-        if t["state"] == "resolved":
+    for t in level(topics, parent, context):
+        sub = plan_of(topics, t["id"], context)
+        if t["state"] in ("resolved", "applied"):
             items.append((t, sub))
         else:
             items += sub
@@ -2001,7 +2248,7 @@ def closed_report(session):
                               "(/live-comments:stop); its steps 1 and 2 are done. Stopping closes only the "
                               "discussion and does not change your work. Carry on the work in progress, such as the "
                               "plan of “Apply resolved”, without asking, and give its results in the chat without "
-                              "setting the activity.")
+                              "setting the activity and without marking questions applied.")
     else:
         text = format_session(s, "the session was closed by leave")
     path.unlink()
@@ -2165,6 +2412,12 @@ def cmd_resolve(args):
     decision = args.decision if args.file is None else Path(args.file).read_text(encoding="utf-8")
     t = call("POST", f"/api/{need_session(args)}/topics/{args.id}/decision", {"decision": decision})
     print(f"topic {t['id']} resolved: {t['decision']}")
+    if t.get("applying"):
+        why = "the user pressed “Resolve and apply”" if t["applying"] == "resolve" else \
+            "auto-apply of each decision, turned on by the user, applies it at once"
+        print(f"{why}: the decision went into a plan of “Apply resolved”" +
+              (f" with its resolved subquestions ({t['planned'] - 1})" if t["planned"] > 1 else "") +
+              "; wait will give the plan — carry it out without waiting for the other questions")
     if t.get("autoApplied"):
         print("no open questions are left: auto-apply, turned on by the user, applied the resolved ones; "
               "wait will give the plan")
@@ -2176,6 +2429,15 @@ def cmd_close(args):
     if t.get("autoApplied"):
         print("no open questions are left: auto-apply, turned on by the user, applied the resolved ones; "
               "wait will give the plan")
+
+
+def cmd_applied(args):
+    t = call("POST", f"/api/{need_session(args)}/topics/{args.id}/applied",
+             {"text": read_text(args), "failed": args.failed})
+    if args.failed:
+        print(f"topic {t['id']} not applied: it stays resolved, left the plan and goes to the next “Apply resolved”")
+    else:
+        print(f"topic {t['id']} applied: {t['decision']}")
 
 
 def session_topics(args):
@@ -2201,8 +2463,7 @@ def cmd_show(args):
 
     def walk(parent, depth):
         for t in (x for x in st["topics"] if x["parent"] == parent):
-            flag = " [WAITING]" if t["id"] in st["queue"] else \
-                " [IN PROGRESS]" if t["state"] == "open" and t.get("inWork") else ""
+            flag = " [WAITING]" if t["id"] in st["queue"] else flag_of(t)
             print(f"{'  ' * depth}- {t['id']} [{STATE_NAME[t['state']]}]{flag} {title_of(t)}")
             walk(t["id"], depth + 1)
 
@@ -2403,6 +2664,9 @@ def main():
     d.add_argument("--decision")
     d.add_argument("-f", "--file")
     cmd("close", "id")
+    ap = cmd("applied", "id")
+    ap.add_argument("-f", "--file")
+    ap.add_argument("--failed", action="store_true")
     cmd("ask").add_argument("-f", "--file", required=True)
     cmd("chat").add_argument("-f", "--file", required=True)
     a = cmd("activity")
@@ -2415,7 +2679,7 @@ def main():
     args = p.parse_args()
     handlers = {"serve": cmd_serve, "stop": cmd_stop, "open": cmd_open, "embed": cmd_embed, "wait": cmd_wait,
                 "leave": cmd_leave, "show": cmd_show, "thread": cmd_thread, "reply": cmd_reply,
-                "branch": cmd_branch, "resolve": cmd_resolve, "close": cmd_close, "ask": cmd_ask,
+                "branch": cmd_branch, "resolve": cmd_resolve, "close": cmd_close, "applied": cmd_applied, "ask": cmd_ask,
                 "chat": cmd_chat, "activity": cmd_activity, "image": cmd_image, "sessions": cmd_sessions, "purge": cmd_purge,
                 "disconnect": cmd_disconnect}
     return handlers[args.cmd](args) or 0

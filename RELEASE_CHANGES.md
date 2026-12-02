@@ -2,31 +2,27 @@
 
 What the plugin versions being released change against their previous versions. Before every release the file is written anew for the versions being released.
 
-## live-comments 1.12.0
+## live-comments 1.13.0
 
-### Changes page
+### Applying resolved questions
 
-- **Groups of the file list** — a click on the header of “Changes” or “Staged Changes” in the “☰ Files” list folds or unfolds the whole group. Folded groups are remembered in the browser for the repository, like folded folders.
-- **Folding the tree** — the buttons above the search field of the file list: “Collapse all” and “Expand all” fold and unfold all folders and both groups, “Collapse nested” and “Expand nested” fold and unfold the folders inside the chosen folder at any depth.
-- **Folded files** — collapsed and expanded file diffs are remembered in the browser for the repository until the HEAD commit changes.
-- **Next unanswered** — Alt+N goes to the next open question on lines where it is the user's turn, also in the other group. Its file and discussion unfold, and the page shows Claude's last message of the question at the top.
-- **Ask and carry out now** — the “▾” arrow next to “Ask” of a question on lines sends the question as a message of “Reply and carry out now”: Claude carries it out right away and answers with the result in its discussion.
-- **Scroll position** — when the discussions under lines or the diffs change, the page stays at the same diff line or message at the top of the window.
+- **The questions stay** — “Apply resolved” and auto-apply no longer remove the finished branches from the discussion. The resolved questions of the plan stay in the tree and in the “Plan of accepted decisions” block with the badge “applying…”, and pressing “Apply resolved” again hands only the resolved questions that are not in a plan yet.
+- **The “applied” state** — as soon as Claude carries out an item of the plan, it marks its question “applied” with `cm.py applied` and answers in the question with what was done: what changed and where, with links to the files, and what was checked. The answer counts as a new reply. An item that could not be carried out is marked with `--failed`: the question stays resolved with Claude's answer on why, leaves the plan and goes to the next “Apply resolved”.
+- **“Resolve and apply”** — the item in the menu of the “▾” arrow next to “Resolve”: Claude records the decision, and it goes to Claude for execution at once, without waiting for “Apply resolved” and the other questions, together with the resolved subquestions of the question that are not in a plan yet, except those under an open subquestion. While the request waits, the question has the badge “awaiting decision to apply”.
+- **“Apply each as soon as resolved”** — a mode of auto-apply in the menu of “Apply resolved”, with the badge “applies each right away”: every decision Claude records is applied at once, as by “Resolve and apply”, and the resolved questions without a plan go when it is turned on. Like “Apply when all questions are resolved”, it stays until cancelled, carries over to the session's next discussion and becomes the auto-apply of new sessions.
+- **Plan items under a closed question** — the decision of a subquestion of a closed question stands in the plan for Claude as a subitem of the decision above the closed question, as on the session page, not as an item of the top level.
+- **Reopening** — an applied question is not reopened. A resolved question of a plan being carried out can be reopened: it leaves the plan, and Claude stops carrying out its item and says what of it was already done.
 
-### Topic page
+### Cancelling Resolve
 
-- **Lines of a question** — the file, the lines and the diff fragment of a question on lines stand in its first message, and the title of the topic shows them under the pointer too. Claude makes the title of such a question from the question together with its file and diff fragment.
-- **Reply in a subquestion** — the item in the menu of the “Reply” button opens a subquestion of the topic with the typed message, and Claude answers in it.
-- **Apply at diff blocks** — every ```` ```diff ```` block of Claude's reply in an open topic has the “Apply” button, also without the path of a file: Claude makes the change in the file right away and answers in the topic.
+- **“Cancel Resolve”** — after “Resolve” is pressed, the button stands in its place until Claude records the decision and cancels a press by mistake right away: the question stays open as before the press, and the typed decision leaves the discussion and returns to the reply field. The second click of a double click on “Resolve” does not press it. If Claude is already recording the decision, `cm.py resolve` answers that the user cancelled Resolve, and Claude records nothing and remembers nothing.
 
-### Stopping
+### Deleting questions
 
-- Stopping the discussion no longer stops Claude's work in progress, such as the plan of “Apply resolved”: Claude carries it on and gives its results in the chat.
-
-### Python
-
-- The plugin runs `python3` from the standard `PATH` of the system (`getconf PATH`), not the one a version manager such as mise or pyenv picks by the current directory. Run `/live-comments:statusline` again to make the live-comments line of the status line run the same way.
+- **“Delete”** — the button on the page of an applied or closed question and in its row of the tree deletes the question with its subquestions, when they are all applied or closed too.
+- **“Clean up (N)”** — the button in the header of the session page deletes at once every applied or closed question whose subquestions are all applied or closed too, together with them, also a closed subquestion of an open question.
 
 ### Upgrading
 
-- The server version is 40, and `/live-comments:start` restarts a server left running by the previous version. Reload the open discussion pages.
+- The server version is 41, and `/live-comments:start` restarts a server left running by the previous version. Reload the open discussion pages.
+- A plan of “Apply resolved” that waited for Claude in a discussion of the previous version returns its questions to the discussion as resolved questions of the plan.

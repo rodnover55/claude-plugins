@@ -5,14 +5,16 @@ text and the scroll position stay.
     python3 -m unittest discover -s plugins/live-comments/tests
 
 The tests start their own server and a Firefox without a window; without
-Firefox they are skipped.
+Firefox they are skipped. A test neither sleeps nor polls the page: after
+each action it asks the page to settle (lcSettle of app.js) — the page
+answers when it has done what it started and shows the state of the server
+— and then checks the page once.
 """
 
 import base64
 import shutil
 import subprocess
 import tempfile
-import time
 import unittest
 import uuid
 from pathlib import Path
@@ -104,6 +106,12 @@ new MutationObserver(list => list.forEach(m => {
 })).observe(document.getElementById("lc-app"), {childList: true, subtree: true, attributes: true, characterData: true});
 """
 
+# The data-act of the buttons of the reply row, besides the "Reply" ones.
+ACTIONS = """
+return Array.from(document.querySelectorAll('.lc-replybox .lc-actions > button, .lc-split-resolve > button'),
+                  b => b.getAttribute('data-act'));
+"""
+
 
 def setUpModule():
     global server, browser, work
@@ -160,26 +168,39 @@ class PageTest(unittest.TestCase):
     def ask(self, tid, text):
         server.post(f"/api/{self.sid}/topics/{tid}/messages", {"text": text})
 
+    def settle(self):
+        """Lets the page finish what it has started and draw the state the
+        server has now (lcSettle of app.js); when the page leaves for another
+        one, opens that one and lets it settle too."""
+        while True:
+            left = browser.js("return lcSettle()").get("leaving")
+            if not left:
+                return
+            browser.open(left)
+
+    def shows(self, script, *args):
+        """Lets the page settle and checks that script returns a true value on it."""
+        self.settle()
+        self.assertTrue(browser.js(script, *args), script)
+
     def page(self, path="", ready=".lc-head"):
         browser.open(f"{server.origin}/{self.sid}{path}")
-        browser.wait("return !!document.querySelector(arguments[0])", ready)
+        self.shows("return !!document.querySelector(arguments[0])", ready)
 
     def update(self, topic=None):
-        """Changes the state of the session and waits until the page shows
-        it; topic — the topic Claude is said to work on."""
+        """Changes the state of the session, and the page shows it; topic —
+        the topic Claude is said to work on."""
         self.updates += 1
         text = f"working on step {self.updates}"
         server.post(f"/api/{self.sid}/activity", {"text": text, "topic": topic})
-        browser.wait("return document.querySelector('.lc-status').textContent.includes(arguments[0])", text)
+        self.shows("return document.querySelector('.lc-status').textContent.includes(arguments[0])", text)
 
     def same_after_reload(self):
         """The page brought to the state by updates is the page a reload shows."""
         self.update()
         before = browser.js(HTML)
-        browser.js("location.reload()")
-        browser.wait("const s = document.querySelector('.lc-status'); return s && s.textContent.includes(arguments[0])",
-                     f"working on step {self.updates}")
-        time.sleep(0.2)
+        browser.refresh()
+        self.settle()
         self.assertEqual(browser.js(HTML), before)
 
     def point(self, text, root=".lc-msg"):
@@ -188,9 +209,10 @@ class PageTest(unittest.TestCase):
         return at
 
     def press(self, selector):
-        """Clicks the middle of the first element selector."""
+        """Clicks the middle of the first element selector and lets the page settle."""
         at = browser.js(CENTER, selector)
         browser.click(at["x"], at["y"])
+        self.settle()
 
     def drag(self, at, dy, clicks=1, held=None, moving=None):
         """Presses the left button at point at — the last of clicks presses is
@@ -266,12 +288,12 @@ class SelectionTest(PageTest):
         sel = self.drag(self.point("word9 "), 150)
         self.ask(self.tid, "One more question")
         self.reply(self.tid, "The second reply of Claude")
-        browser.wait("return document.querySelectorAll('.lc-msg').length === 4")
+        self.shows("return document.querySelectorAll('.lc-msg').length === 4")
         self.assertEqual(browser.js(SELECTION), sel)
 
     def test_quote_button_puts_selection_into_field(self):
         self.drag(self.point("word9 "), 60)
-        browser.wait("const b = document.querySelector('.lc-dbar'); return b && !b.hidden;")
+        self.shows("const b = document.querySelector('.lc-dbar'); return b && !b.hidden;")
         self.update()
         self.press(".lc-dbar button")
         value = browser.js("return document.querySelector('textarea[data-key]').value")
@@ -292,7 +314,7 @@ class StableTest(PageTest):
         self.update()
         self.ask(self.tid, "One more question")
         self.reply(self.tid, "The second reply of Claude")
-        browser.wait("return document.querySelectorAll('.lc-msg').length === 4")
+        self.shows("return document.querySelectorAll('.lc-msg').length === 4")
         self.assertTrue(browser.js("return window.lcKept.every(el => el.isConnected)"))
         self.assertEqual(browser.js("return document.querySelectorAll('.lc-msg')[3].textContent"),
                          "ClaudenewThe second reply of Claude")
@@ -327,7 +349,7 @@ class StableTest(PageTest):
                              f"working on step {step}")
         self.ask(self.tid, "One more question")
         self.same_after_reload()
-        self.assertEqual(server.get(f"/api/{self.sid}/next?timeout=5")["task"]["tid"], self.tid)
+        self.assertEqual(server.get(f"/api/{self.sid}/next?timeout=0")["task"]["tid"], self.tid)
         self.same_after_reload()
         self.reply(self.tid, "The second reply\n\n- with a list\n- of two items")
         made = server.post(f"/api/{self.sid}/topics/{self.tid}/branch", {"questions": [
@@ -343,6 +365,10 @@ class StableTest(PageTest):
         server.post(f"/api/{self.sid}/topics/{self.tid}/decision", {"decision": "The decision of the question"})
         server.post(f"/api/{self.sid}/topics/{other}/close")
         self.same_after_reload()
+        server.post(f"/api/sessions/{self.sid}/apply")
+        self.same_after_reload()
+        server.post(f"/api/{self.sid}/topics/{self.tid}/applied", {"text": "Changed **the file**"})
+        self.same_after_reload()
 
     def test_field_keeps_text_cursor_focus_and_undo(self):
         self.page("/" + self.tid, "textarea[data-key]")
@@ -352,7 +378,7 @@ class StableTest(PageTest):
         self.update()
         self.ask(self.tid, "One more question")
         self.reply(self.tid, "The second reply of Claude")
-        browser.wait("return document.querySelectorAll('.lc-msg').length === 4")
+        self.shows("return document.querySelectorAll('.lc-msg').length === 4")
         state = browser.js("""
             const ta = document.activeElement;
             return [ta === window.lcField, ta.isConnected, ta.value, ta.selectionStart, ta.selectionEnd];
@@ -369,7 +395,7 @@ class StableTest(PageTest):
         browser.keys("a reply of the user")
         browser.js("window.lcField = document.activeElement;")
         self.press("button[data-act=reply]")
-        browser.wait("return document.querySelectorAll('.lc-msg.lc-user').length === 2")
+        self.shows("return document.querySelectorAll('.lc-msg.lc-user').length === 2")
         self.assertEqual(browser.js("return [window.lcField.isConnected, window.lcField.value]"), [True, ""])
         self.assertEqual(browser.js("return document.querySelectorAll('.lc-msg.lc-user .lc-md')[1].textContent"),
                          "a reply of the user")
@@ -380,10 +406,53 @@ class StableTest(PageTest):
         browser.keys("a reply of the user")
         self.press("button[data-act=reply-menu]")
         self.press("button[data-act=reply-sub]")
-        browser.wait("return document.querySelectorAll('.lc-msg .lc-branch li').length === 1")
+        self.shows("return document.querySelectorAll('.lc-msg .lc-branch li').length === 1")
         self.assertEqual(browser.js("return document.querySelector('textarea[data-key]').value"), "")
         subs = [t for t in server.get(f"/api/{self.sid}/wait?rev=-1")["topics"] if t["parent"] == self.tid]
         self.assertEqual([[m["author"], m["text"]] for t in subs for m in t["messages"]], [["user", "a reply of the user"]])
+
+    def test_resolve_and_apply_sends_the_decision_to_apply(self):
+        self.page("/" + self.tid, "textarea[data-key]")
+        self.press("textarea[data-key]")
+        browser.keys("my decision")
+        self.press("button[data-act=resolve-menu]")
+        self.assertEqual(browser.js("return document.querySelector('.lc-split-resolve .lc-menu-item').firstChild.data"),
+                         "Resolve and apply")
+        self.press("button[data-act=resolve-now]")
+        self.shows("return document.querySelectorAll('.lc-msg.lc-resolve').length === 1")
+        self.assertIsNone(browser.js("return document.querySelector('.lc-menu')"))
+        self.assertEqual(browser.js("return [document.querySelector('textarea[data-key]').value,"
+                                    " document.querySelector('.lc-claude-status .lc-badge').textContent]"),
+                         ["", "awaiting decision to apply"])
+        t = next(x for x in server.get(f"/api/{self.sid}/state")["topics"] if x["id"] == self.tid)
+        self.assertEqual([t["resolveApply"], t["messages"][-1]["text"]], [True, "my decision"])
+        server.post(f"/api/{self.sid}/topics/{self.tid}/decision", {"decision": "The decision"})
+        self.shows("return document.querySelector('.lc-topic-head .lc-badge').textContent === 'applying…'")
+
+    def test_cancel_resolve_returns_the_decision_to_the_field(self):
+        self.page("/" + self.tid, "textarea[data-key]")
+        self.press("textarea[data-key]")
+        browser.keys("my decision")
+        # The page's clock stands still until it is moved on.
+        browser.js("const at = Date.now(); window.lcClock = 0; window.Date.now = () => at + window.lcClock;")
+        self.press("button[data-act=resolve]")
+        # Cancel Resolve stands in place of Resolve, and Close is unavailable.
+        self.shows("return document.querySelectorAll('.lc-msg.lc-resolve').length === 1")
+        self.assertEqual(browser.js(ACTIONS), ["unresolve"])
+        # The second click of a double click on Resolve does not cancel it.
+        self.press("button[data-act=unresolve]")
+        self.assertEqual(browser.js("return document.querySelectorAll('.lc-msg.lc-resolve, [data-act=unresolve]').length"), 2)
+        browser.js("window.lcClock = 1000")
+        self.press("textarea[data-key]")
+        browser.keys("typed since")
+        self.press("button[data-act=unresolve]")
+        self.shows("return !document.querySelector('.lc-msg.lc-resolve, [data-act=unresolve]')")
+        self.assertEqual(browser.js(ACTIONS), ["resolve", "resolve-menu", "close"])
+        self.assertEqual(browser.js("const ta = document.querySelector('textarea[data-key]');"
+                                    " return [ta.value, document.activeElement === ta]"),
+                         ["my decision\n\ntyped since", True])
+        t = next(x for x in server.get(f"/api/{self.sid}/state")["topics"] if x["id"] == self.tid)
+        self.assertEqual([t["state"], t["resolveRequested"], len(t["messages"])], ["open", None, 2])
 
     def test_scroll_position_stays(self):
         self.page("/" + self.tid, ".lc-msg.lc-claude")
@@ -396,7 +465,7 @@ class StableTest(PageTest):
                 self.update()
                 self.ask(self.tid, "One more question")
                 self.reply(self.tid, paragraphs("more", 3))
-                browser.wait("return document.querySelectorAll('.lc-msg').length === arguments[0]", count + 2)
+                self.shows("return document.querySelectorAll('.lc-msg').length === arguments[0]", count + 2)
                 after = browser.js("return [Math.round(scrollY), Math.round(document.querySelector('.lc-md p')"
                                    ".getBoundingClientRect().top)]")
                 self.assertEqual(after, before)
@@ -433,9 +502,9 @@ class StableTest(PageTest):
         self.press("textarea[data-key]")
         browser.keys("a draft")
         self.page("/" + other, "a[data-draft]")
-        self.press("a[data-draft]")
-        browser.wait("return location.pathname.endsWith(arguments[0]) && document.activeElement.tagName === 'TEXTAREA'",
-                     self.tid)
+        browser.click_link("a[data-draft]")
+        self.shows("return location.pathname.endsWith(arguments[0]) && document.activeElement.tagName === 'TEXTAREA'",
+                   self.tid)
         self.assertEqual(browser.js("return document.activeElement.value"), "a draft")
 
 
@@ -471,10 +540,10 @@ class DiffBlockTest(PageTest):
     def test_view_switch_redraws_the_blocks_of_both_sides(self):
         self.assertEqual(browser.js("return document.querySelectorAll('.lc-msg .lc-mdiff').length"), 2)
         self.press(".lc-msg .lc-code-diff button[data-mode=split]")
-        browser.wait("return document.querySelectorAll('.lc-msg .lc-dt-split').length === 2")
+        self.shows("return document.querySelectorAll('.lc-msg .lc-dt-split').length === 2")
         self.assertEqual(self.cells(".lc-claude tr:has(.lc-cadd) td"), ["4", "old line", "4", "new line"])
         self.press(".lc-msg .lc-code-diff button[data-mode=inline]")
-        browser.wait("return document.querySelectorAll('.lc-msg .lc-dt-inline').length === 2")
+        self.shows("return document.querySelectorAll('.lc-msg .lc-dt-inline').length === 2")
         self.assertEqual(self.cells(".lc-claude tr.lc-dr-del td, .lc-claude tr.lc-dr-add td"),
                          ["4", "", "-", "old line", "", "4", "+", "new line"])
         self.assertEqual(self.cells(".lc-msg .lc-code-diff button.lc-on"), ["Inline", "Inline"])
@@ -483,15 +552,15 @@ class DiffBlockTest(PageTest):
     def test_apply_button_sends_the_block_to_carry_out_now(self):
         self.assertEqual(self.cells(".lc-msg .lc-code-diff button[data-act=code-apply]"), ["Apply"])
         self.press(".lc-claude .lc-code-diff button[data-act=code-apply]")
-        browser.wait("return document.querySelectorAll('.lc-msg .lc-mdiff').length === 3")
+        self.shows("return document.querySelectorAll('.lc-msg .lc-mdiff').length === 3")
         sent = server.get(f"/api/{self.sid}/wait?rev=-1")["topics"][0]["messages"][-1]
         self.assertEqual(sent["text"], "Apply this diff:\n\n" + DIFF_BLOCK.split("\n\n", 1)[1].strip())
         self.assertTrue(sent["carryOut"])
         # A block with the path of its file names the file.
         self.reply(self.tid, DIFF_BLOCK.replace("```diff", "```diff src/app.py"))
-        browser.wait("return document.querySelectorAll('.lc-msg .lc-mdiff').length === 4")
+        self.shows("return document.querySelectorAll('.lc-msg .lc-mdiff').length === 4")
         self.press(".lc-code-diff:has(.lc-code-file:not(:empty)) button[data-act=code-apply]")
-        browser.wait("return document.querySelectorAll('.lc-msg .lc-mdiff').length === 5")
+        self.shows("return document.querySelectorAll('.lc-msg .lc-mdiff').length === 5")
         sent = server.get(f"/api/{self.sid}/wait?rev=-1")["topics"][0]["messages"][-1]
         self.assertEqual(sent["text"].split("\n")[0], "Apply this diff to `src/app.py`:")
 
@@ -502,9 +571,9 @@ class DiffBlockTest(PageTest):
 
     def test_quote_button_puts_selected_lines_as_a_diff_block(self):
         self.press(".lc-msg .lc-code-diff button[data-mode=inline]")
-        browser.wait("return document.querySelectorAll('.lc-msg .lc-dt-inline').length === 2")
+        self.shows("return document.querySelectorAll('.lc-msg .lc-dt-inline').length === 2")
         self.drag(self.point("old line", ".lc-claude .lc-mdiff"), 18)
-        browser.wait("const b = document.querySelector('.lc-dbar'); return b && !b.hidden;")
+        self.shows("const b = document.querySelector('.lc-dbar'); return b && !b.hidden;")
         self.press(".lc-dbar button")
         value = browser.js("return document.querySelector('textarea[data-key]').value")
         self.assertEqual(value.strip(), "> ```diff\n> -old line\n> +new line\n> ```")
@@ -548,8 +617,8 @@ class FullScreenTest(PageTest):
         self.tid = self.topic("How does it look?", f"The picture:\n\n![a picture]({url})\n\n" + BLOCKS + DIFF_BLOCK)
         self.page("/" + self.tid, ".lc-msg.lc-claude .lc-mdiff")
         # The image and the diagram move the blocks under them when they come.
-        browser.wait("return document.querySelector('.lc-claude img').naturalWidth > 0 && "
-                     "!!document.querySelector('.lc-claude .lc-diagram-ready, .lc-claude .lc-diagram-error')", timeout=60)
+        self.shows("return document.querySelector('.lc-claude img').naturalWidth > 0 && "
+                   "!!document.querySelector('.lc-claude .lc-diagram-ready, .lc-claude .lc-diagram-error')")
 
     def tearDown(self):
         browser.js("localStorage.removeItem('lc-diff-mode')")
@@ -561,7 +630,7 @@ class FullScreenTest(PageTest):
     def open_window(self, block, shown):
         """Presses "Full screen" of block and waits for element shown of the window."""
         self.press(f".lc-claude {block} [data-act=full]")
-        browser.wait("return !!document.querySelector('.lc-full:not([hidden]) ' + arguments[0])", shown)
+        self.shows("return !!document.querySelector('.lc-full:not([hidden]) ' + arguments[0])", shown)
 
     def assert_near(self, a, b, delta=1.5):
         for key in a:
@@ -574,7 +643,7 @@ class FullScreenTest(PageTest):
         self.assert_near(self.rect(".lc-full"), browser.js("return {x: 0, y: 0, w: innerWidth, h: innerHeight}"))
         self.assertEqual(browser.js("return document.querySelector('.lc-full pre').textContent"), 'print("code")')
         browser.keys(ESC)
-        browser.wait("return document.querySelector('.lc-full').hidden")
+        self.shows("return document.querySelector('.lc-full').hidden")
         self.assertEqual(browser.js("return document.activeElement.getAttribute('data-act')"), "full")
         self.assertGreater(scrolled, 0)
         self.assertEqual(browser.js("return scrollY"), scrolled)
@@ -604,11 +673,11 @@ class FullScreenTest(PageTest):
         self.open_window(".lc-code-diff", ".lc-dtable")
         for mode, label in (("split", "Side by side"), ("inline", "Inline")):
             self.press(f".lc-full button[data-mode={mode}]")
-            browser.wait("return !!document.querySelector('.lc-full .lc-dt-' + arguments[0]) && "
-                         "!!document.querySelector('.lc-msg .lc-dt-' + arguments[0])", mode)
+            self.shows("return !!document.querySelector('.lc-full .lc-dt-' + arguments[0]) && "
+                       "!!document.querySelector('.lc-msg .lc-dt-' + arguments[0])", mode)
             self.assertEqual(browser.js("return document.querySelector('.lc-full button.lc-on').textContent"), label)
         self.press(".lc-full [data-act=close-full]")
-        browser.wait("return document.querySelector('.lc-full').hidden")
+        self.shows("return document.querySelector('.lc-full').hidden")
 
     def test_image_is_zoomed_by_the_wheel_and_moved_by_dragging(self):
         self.open_window(".lc-img", ".lc-full-view img")
@@ -641,7 +710,7 @@ class FullScreenTest(PageTest):
         self.assertAlmostEqual(zoomed["w"], fitted["w"] * 1.25, delta=1.5)
         self.assertAlmostEqual(zoomed["x"] + zoomed["w"] / 2, fitted["x"] + fitted["w"] / 2, delta=1.5)
         browser.keys(ESC)
-        browser.wait("return document.querySelector('.lc-full').hidden")
+        self.shows("return document.querySelector('.lc-full').hidden")
         # In the source of the diagram the window shows the code.
         self.press(".lc-claude .lc-diagram-toggle")
         self.open_window(".lc-diagram > .lc-tools", "pre")
@@ -655,6 +724,11 @@ class TreeTest(PageTest):
         return browser.js("return Array.from(document.querySelectorAll('.lc-root > li')).map(li => "
                           "li.getAttribute('data-tid'))")
 
+    def badges(self):
+        """Returns the state badges of the top-level rows that have them."""
+        return browser.js("return Array.from(document.querySelectorAll('.lc-root > li > .lc-row > .lc-badge'), "
+                          "b => b.textContent)")
+
     def test_rows_stay_and_move(self):
         first = self.topic("The first question", "The first reply")
         second = self.topic("The second question", "The second reply")
@@ -665,11 +739,11 @@ class TreeTest(PageTest):
         self.assertTrue(browser.js(KEPT, ".lc-root > li"))
         # A resolved question goes below the open ones.
         server.post(f"/api/{self.sid}/topics/{first}/decision", {"decision": "Decided"})
-        browser.wait("return document.querySelector('.lc-root > li').getAttribute('data-tid') === arguments[0]", second)
+        self.shows("return document.querySelector('.lc-root > li').getAttribute('data-tid') === arguments[0]", second)
         self.assertEqual(self.rows(), [second, first])
         self.assertTrue(browser.js("return window.lcKept.every(el => el.isConnected)"))
         third = self.topic("The third question")
-        browser.wait("return document.querySelectorAll('.lc-root > li').length === 3")
+        self.shows("return document.querySelectorAll('.lc-root > li').length === 3")
         self.assertEqual(self.rows(), [second, third, first])
         self.assertTrue(browser.js("return window.lcKept.every(el => el.isConnected)"))
 
@@ -693,6 +767,12 @@ class TreeTest(PageTest):
         self.same_after_reload()
         server.post(f"/api/sessions/{self.sid}/apply")
         self.same_after_reload()
+        self.assertEqual(len(self.rows()), 3)
+        for tid in (first, made["topics"][0]["id"]):
+            server.post(f"/api/{self.sid}/topics/{tid}/applied", {"text": "Done"})
+        self.same_after_reload()
+        server.post(f"/api/sessions/{self.sid}/delete-done")
+        self.same_after_reload()
         self.assertEqual(len(self.rows()), 2)
 
     def test_asked_question_becomes_a_row(self):
@@ -705,7 +785,7 @@ class TreeTest(PageTest):
         self.assertEqual(browser.js("return [document.activeElement.value, document.activeElement.selectionStart]"),
                          ["a new question", 14])
         self.press("button[data-act=ask]")
-        browser.wait("return document.querySelectorAll('.lc-root > li').length === 2")
+        self.shows("return document.querySelectorAll('.lc-root > li').length === 2")
         self.assertTrue(browser.js("return window.lcKept.every(el => el.isConnected)"))
         self.assertEqual(browser.js("return document.querySelector('textarea[data-key=new]').value"), "")
         self.assertEqual(browser.js("return document.querySelectorAll('.lc-root > li .lc-title')[1].textContent"),
@@ -731,21 +811,117 @@ class TreeTest(PageTest):
         self.page("", ".lc-root > li")
         self.press("button[data-act=apply-menu]")
         self.press("button[data-act=auto-apply-once]")
-        browser.wait("return !!document.querySelector('.lc-split .lc-badge')")
+        self.shows("return !!document.querySelector('.lc-split .lc-badge')")
         self.assertEqual(browser.js("return document.querySelector('.lc-split .lc-badge').textContent"),
                          "applies once · open: 1")
         self.assertEqual(self.rows(), [second, first])
         server.post(f"/api/{self.sid}/topics/{second}/decision", {"decision": "Decided"})
-        browser.wait("return !document.querySelector('.lc-root > li')")
+        # The applied questions stay in the discussion until Claude marks them applied.
+        self.shows("return document.querySelectorAll('.lc-root > li.lc-s-applying').length === 2")
+        self.assertEqual(self.badges(), ["applying…", "applying…"])
         self.assertIsNone(browser.js("return document.querySelector('.lc-split .lc-badge')"))
         state = server.get(f"/api/{self.sid}/wait?rev=-1")
-        self.assertEqual([state["applied"], state["autoApply"]], [1, None])
-        # The next resolved question stays in the discussion.
+        self.assertEqual([state["plans"], state["autoApply"]], [1, None])
+        # The next resolved question waits for "Apply resolved".
         third = self.topic("The third question")
         server.post(f"/api/{self.sid}/topics/{third}/decision", {"decision": "Decided"})
-        browser.wait("return !!document.querySelector('.lc-root > li.lc-resolved')")
-        self.assertEqual(self.rows(), [third])
-        self.assertEqual(server.get(f"/api/{self.sid}/wait?rev=-1")["applied"], 1)
+        self.shows("return !!document.querySelector('.lc-root > li.lc-s-resolved')")
+        self.assertEqual(self.rows(), [first, second, third])
+        self.assertEqual(server.get(f"/api/{self.sid}/wait?rev=-1")["plans"], 1)
+
+    def test_apply_each_as_soon_as_resolved(self):
+        first = self.topic("The first question", "The first reply")
+        second = self.topic("The second question", "The second reply")
+        server.post(f"/api/{self.sid}/topics/{first}/decision", {"decision": "Decided"})
+        self.addCleanup(server.post, f"/api/sessions/{self.sid}/auto-apply", {"on": False})
+        self.page("", ".lc-root > li")
+        self.press("button[data-act=apply-menu]")
+        # The modes go from the narrowest.
+        self.assertEqual(browser.js("return Array.from(document.querySelectorAll('.lc-menu button'), b => b.getAttribute('data-act'))"),
+                         ["auto-apply-once", "auto-apply-each", "auto-apply-on"])
+        self.press("button[data-act=auto-apply-each]")
+        # The resolved one goes at once, while the second question is open.
+        self.shows("return document.querySelectorAll('.lc-root > li.lc-s-applying').length === 1")
+        self.assertEqual(browser.js("return document.querySelector('.lc-split .lc-badge').textContent"),
+                         "applies each right away")
+        self.assertEqual(server.get(f"/api/{self.sid}/wait?rev=-1")["plans"], 1)
+        third = self.topic("The third question")
+        server.post(f"/api/{self.sid}/topics/{third}/decision", {"decision": "Decided"})
+        self.shows("return document.querySelectorAll('.lc-root > li.lc-s-applying').length === 2")
+        self.assertEqual(server.get(f"/api/{self.sid}/wait?rev=-1")["plans"], 2)
+        self.assertEqual(self.badges(), ["applying…", "applying…"])
+        self.assertEqual(self.rows()[0], second)
+
+    def test_applied_question_is_deleted_by_its_row(self):
+        first = self.topic("The first question", "The first reply")
+        second = self.topic("The second question", "The second reply")
+        server.post(f"/api/{self.sid}/topics/{first}/decision", {"decision": "Decided"})
+        server.post(f"/api/sessions/{self.sid}/apply")
+        self.page("", ".lc-root > li")
+        browser.js(KEEP, ".lc-root > li")
+        self.assertEqual(self.badges(), ["applying…"])
+        self.assertTrue(browser.js("return document.title.startsWith('(2) ')"))
+        self.assertIsNone(browser.js("return document.querySelector('[data-act=delete-done], .lc-row-delete')"))
+        self.assertEqual(browser.js("return document.querySelector('.lc-plan .lc-badge').textContent"), "applying…")
+        server.post(f"/api/{self.sid}/topics/{first}/applied", {"text": "Changed the file"})
+        self.shows("return !!document.querySelector('.lc-row-delete')")
+        self.assertTrue(browser.js(KEPT, ".lc-root > li"))
+        self.assertEqual(self.badges(), ["applied"])
+        # The report of what was done is a new reply.
+        self.shows("return document.title.startsWith('(3) ')")
+        self.assertEqual(browser.js("return document.querySelector('[data-act=delete-done]').textContent"),
+                         "Clean up (1)")
+        self.assertTrue(browser.js("return !!document.querySelector('.lc-plan .lc-plan-done')"))
+        browser.js("window.confirm = () => true")
+        self.press(f".lc-root > li[data-tid='{first}'] .lc-row-delete")
+        self.shows("return document.querySelectorAll('.lc-root > li').length === 1")
+        self.assertEqual(self.rows(), [second])
+        self.assertIsNone(browser.js("return document.querySelector('[data-act=delete-done], .lc-decisions')"))
+
+    def test_applied_question_page_shows_the_report_and_deletes_it(self):
+        tid = self.topic("The question", "The reply")
+        server.post(f"/api/{self.sid}/topics/{tid}/decision", {"decision": "Decided"})
+        server.post(f"/api/sessions/{self.sid}/apply")
+        self.page("/" + tid, ".lc-topic")
+        # A question in the plan is reopened, not deleted.
+        buttons = "return Array.from(document.querySelectorAll('.lc-topic > .lc-body > .lc-actions button'), b => b.textContent)"
+        self.assertEqual(browser.js(buttons), ["Reopen"])
+        self.assertEqual(browser.js("return document.querySelector('.lc-topic-head .lc-badge').textContent"), "applying…")
+        server.post(f"/api/{self.sid}/topics/{tid}/applied", {"text": "Changed **the file**"})
+        self.shows("return !!document.querySelector('.lc-msg.lc-applied')")
+        self.assertEqual(browser.js("return document.querySelector('.lc-msg.lc-applied .lc-who').firstChild.data"), "Applied")
+        self.assertEqual(browser.js("return document.querySelector('.lc-msg.lc-applied strong').textContent"), "the file")
+        self.assertEqual(browser.js(buttons), ["Delete"])
+        browser.js("window.confirm = () => true")
+        self.press("button[data-act=delete-topic]")
+        self.shows("return location.pathname === arguments[0] && !!document.querySelector('.lc-ask')", "/" + self.sid)
+        self.assertEqual(server.get(f"/api/{self.sid}/state")["topics"], [])
+
+    def test_delete_applied_and_closed_keeps_unfinished_ones(self):
+        first = self.topic("The first question", "The first reply")
+        second = self.topic("The second question", "The second reply")
+        closed = self.topic("The closed question", "Its reply")
+        sub = server.post(f"/api/{self.sid}/topics/{second}/branch", {"questions": [
+            {"title": "The subquestion", "text": "Its text"}]})["topics"][0]["id"]
+        for tid in (sub, closed):
+            server.post(f"/api/{self.sid}/topics/{tid}/close")
+        for tid in (first, second):
+            server.post(f"/api/{self.sid}/topics/{tid}/decision", {"decision": "Decided"})
+        server.post(f"/api/sessions/{self.sid}/apply")
+        server.post(f"/api/{self.sid}/topics/{sub}/reopen")
+        for tid in (first, second):
+            server.post(f"/api/{self.sid}/topics/{tid}/applied", {"text": "Done"})
+        self.page("", ".lc-root > li")
+        # The second one waits for its open subquestion.
+        self.assertEqual(browser.js("return Array.from(document.querySelectorAll('.lc-root > li > .lc-row .lc-row-delete'), "
+                                    "b => b.closest('li').getAttribute('data-tid'))"), [first, closed])
+        self.assertEqual(browser.js("return document.querySelector('[data-act=delete-done]').textContent"),
+                         "Clean up (2)")
+        browser.js("window.confirm = text => { window.lcAsked = text; return true; }")
+        self.press("button[data-act=delete-done]")
+        self.shows("return document.querySelectorAll('.lc-root > li').length === 1")
+        self.assertEqual(self.rows(), [second])
+        self.assertTrue(browser.js("return window.lcAsked.startsWith('Delete the applied (1) and closed (1) questions?')"))
 
     def test_apply_resolved_once_leaves_the_auto_apply_of_other_discussions(self):
         def starts_with_auto_apply(sid):
@@ -785,7 +961,7 @@ class StatusBarTest(PageTest):
         browser.js(KEEP, ".lc-sbar .lc-sb-item, .lc-sbar .lc-sb-item span")
         browser.js(WATCH)
         server.post(f"/api/{self.sid}/statusline", {"note": "sent"})
-        browser.wait("return document.querySelector('.lc-sbar').textContent === 'notesent'")
+        self.shows("return document.querySelector('.lc-sbar').textContent === 'notesent'")
         self.assertTrue(browser.js(KEPT, ".lc-sbar .lc-sb-item, .lc-sbar .lc-sb-item span"))
         self.assertEqual(browser.js("return window.lcChanged"), [])
 
@@ -824,7 +1000,7 @@ class DiffTest(PageTest):
     def test_view_switch_redraws_lines(self):
         browser.js(KEEP, "tr.lc-dr")
         self.press("button[data-mode=inline]")
-        browser.wait("return !!document.querySelector('.lc-dt-inline tr.lc-dr-add')")
+        self.shows("return !!document.querySelector('.lc-dt-inline tr.lc-dr-add')")
         self.assertFalse(browser.js("return window.lcKept.some(el => el.isConnected)"))
 
     def test_selection_of_lines_survives_update(self):
@@ -845,7 +1021,7 @@ class DiffTest(PageTest):
         self.ask(tid, "One more question")
         self.same_after_reload()
         # Claude's work on the question alone shows in the discussion under the lines.
-        self.assertEqual(server.get(f"/api/{self.sid}/next?timeout=5")["task"]["tid"], tid)
+        self.assertEqual(server.get(f"/api/{self.sid}/next?timeout=0")["task"]["tid"], tid)
         self.same_after_reload()
         for _ in range(2):
             self.update(tid)
@@ -863,9 +1039,9 @@ class DiffTest(PageTest):
 
     def test_question_on_lines(self):
         self.drag(self.point("changed line 5", "td.lc-cadd"), 20)
-        browser.wait("const b = document.querySelector('[data-act=comment-rows]'); return b && !b.closest('[hidden]');")
+        self.shows("const b = document.querySelector('[data-act=comment-rows]'); return b && !b.closest('[hidden]');")
         self.press("[data-act=comment-rows]")
-        browser.wait("return document.activeElement.getAttribute('data-key') === 'diffnew'")
+        self.shows("return document.activeElement.getAttribute('data-key') === 'diffnew'")
         browser.keys("why these lines?")
         browser.js(KEEP, "textarea[data-key=diffnew], tr.lc-dr")
         self.update()
@@ -873,7 +1049,7 @@ class DiffTest(PageTest):
         self.assertEqual(browser.js("return [window.lcKept.includes(document.activeElement), "
                                     "document.activeElement.value]"), [True, "why these lines?"])
         self.press("[data-act=diff-ask]")
-        browser.wait("return !!document.querySelector('.lc-dcard[data-tid] .lc-msg')")
+        self.shows("return !!document.querySelector('.lc-dcard[data-tid] .lc-msg')")
         self.assertEqual(browser.js("return document.querySelector('.lc-dcard[data-tid] .lc-msg .lc-md').textContent"),
                          "why these lines?")
         self.assertEqual(browser.js("return document.querySelectorAll('textarea[data-key=diffnew]').length"), 0)

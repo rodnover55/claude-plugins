@@ -56,11 +56,15 @@
   var focusKey = takeFocusKey();
   // Whether the menu of the "Apply resolved" button is open.
   var applyMenu = false;
-  // The topic whose "Reply" menu is open, "diffnew" — the "Ask" menu of a
-  // question on lines of the changes page, or null.
+  // The topic whose "Reply" menu is open, "resolve:<topic>" — the topic
+  // whose "Resolve" menu is open, "diffnew" — the "Ask" menu of a question on
+  // lines of the changes page, or null.
   var replyMenu = null;
   // Whether the "Questions" window of the topic page is open.
   var treeMenu = false;
+  // When Resolve was pressed on this page: the second click of a double
+  // click on it does not press "Cancel Resolve" that took its place.
+  var resolvePressed = 0;
   // Whether the tree of questions of the topic page stands in the side panel
   // instead of the "Questions" window. Kept in localStorage, so it survives
   // a reload and moving between pages.
@@ -142,6 +146,121 @@
     clearTimeout(toastTimer);
     toastTimer = setTimeout(function () { toastEl.hidden = true; }, 3000);
   }
+
+  // ---- the page at rest. The tests ask the page through window.lcSettle()
+  // when it is done with what it has started — its requests to the server,
+  // diagrams, images and the calls deferred by later — and has drawn the
+  // state the server had at the moment of the question. They wait for
+  // nothing else and never sleep.
+
+  // How many promises of track have not settled yet.
+  var tasks = 0;
+  // The calls deferred by later: {fn, timer}.
+  var deferred = [];
+  // The steps of lcSettle waiting for a task to end or for a state to be drawn.
+  var waiters = [];
+  // The address the page is leaving for (see go), or null.
+  var leaving = null;
+
+  // Runs fn as the next task of the page: after the handlers of a promise
+  // that has just settled, without the delay of setTimeout.
+  var nextTask = (function () {
+    var ch = new MessageChannel(), queue = [];
+    ch.port1.onmessage = function () {
+      var q = queue;
+      queue = [];
+      q.forEach(function (fn) { fn(); });
+    };
+    return function (fn) {
+      queue.push(fn);
+      if (queue.length === 1) ch.port2.postMessage(0);
+    };
+  })();
+
+  // Wakes the steps of lcSettle waiting for the page.
+  function wake() {
+    var w = waiters;
+    waiters = [];
+    w.forEach(nextTask);
+  }
+
+  // Counts promise p as work of the page until it settles; returns p.
+  function track(p) {
+    tasks++;
+    function end() {
+      tasks--;
+      wake();
+    }
+    p.then(end, end);
+    return p;
+  }
+
+  // Calls fn in ms milliseconds, as setTimeout; lcSettle calls it at once.
+  function later(fn, ms) {
+    var d = { fn: fn };
+    d.timer = setTimeout(function () {
+      cancel(d);
+      fn();
+    }, ms);
+    deferred.push(d);
+    return d;
+  }
+
+  // Cancels call d of later; null cancels nothing.
+  function cancel(d) {
+    if (!d) return;
+    clearTimeout(d.timer);
+    var i = deferred.indexOf(d);
+    if (i >= 0) deferred.splice(i, 1);
+  }
+
+  // Leaves the page for address href.
+  function go(href) {
+    leaving = new URL(href, location.href).href;
+    wake();
+    location.href = href;
+  }
+
+  // The promise of the page at rest: it resolves with {} when the page has
+  // drawn the state the server had at the moment of the call, has no work
+  // and no deferred calls — it makes them at once — and its images are
+  // loaded; when the page is being left, with {leaving: address}. For the tests.
+  window.lcSettle = function () {
+    return new Promise(function (resolve) {
+      // The state number of the server, once the page has no work.
+      var target = null;
+      function step() {
+        if (leaving) return resolve({ leaving: leaving });
+        if (gone) return resolve({});
+        if (deferred.length) {
+          var due = deferred;
+          deferred = [];
+          due.forEach(function (d) {
+            clearTimeout(d.timer);
+            d.fn();
+          });
+          return nextTask(step);
+        }
+        if (tasks) return waiters.push(step);
+        var img = [].find.call(document.images, function (i) { return !i.complete; });
+        if (img) {
+          img.addEventListener("load", function () { nextTask(step); }, { once: true });
+          img.addEventListener("error", function () { nextTask(step); }, { once: true });
+          return;
+        }
+        if (target === null) {
+          fetch(API + "/state", { cache: "no-store" }).then(function (r) { return r.json(); }).then(function (s) {
+            target = typeof s.rev === "number" ? s.rev : -1;
+            step();
+          }, function () { resolve({}); });
+          return;
+        }
+        if (rev < target) return waiters.push(step);
+        resolve({});
+      }
+      step();
+    });
+  };
 
   // ---- Markdown of messages and decisions, as in GitHub comments: headings,
   // paragraphs with their line breaks, lists (nested, tasks), quotes, code
@@ -745,9 +864,9 @@
         throw e;
       });
     }
-    diagramCache[key].then(put, function (e) {
+    track(diagramCache[key].then(put, function (e) {
       el.appendChild(make("div", "lc-diagram-error", (kind === "mermaid" ? "Mermaid: " : "PlantUML: ") + (e && e.message || e)));
-    });
+    }));
   }
 
   // ---- Full screen: the "Full screen" button of a code block, a diagram or
@@ -1030,10 +1149,12 @@
     return done;
   }
 
-  // The topic state for a badge: [class, text].
+  // The topic state for a badge: [class, text]. A resolved topic in the plan
+  // of "Apply resolved" is being applied until Claude marks it applied.
   function status(t) {
     if (t.state === "closed") return ["closed", "closed"];
-    if (t.state === "resolved") return ["resolved", "resolved"];
+    if (t.state === "applied") return ["applied", "applied"];
+    if (t.state === "resolved") return t.applying ? ["applying", "applying…"] : ["resolved", "resolved"];
     if (st.working && st.working.tid === t.id)
       return ["working", st.working.carryOut ? "Claude is carrying it out…" :
         st.working.resolve && t.resolveRequested ? "Claude is recording the decision…" : "Claude is replying…"];
@@ -1042,7 +1163,7 @@
       var done = answeredIds(t);
       var asks = t.messages.filter(function (m) { return m.author === "user" && m.kind !== "resolve" && !done[m.id]; });
       var text = asks.some(function (m) { return m.carryOut; }) ? "awaiting carrying out" :
-        asks.length ? "awaiting reply" : "awaiting decision";
+        asks.length ? "awaiting reply" : t.resolveApply ? "awaiting decision to apply" : "awaiting decision";
       return ["queued", st.queue.length > 1 ? text + " · #" + (qi + 1) + " in queue" : text];
     }
     if (t.inWork) return ["working", "Claude is working on the question…"];
@@ -1054,11 +1175,17 @@
     return !!expanded[t.id] && (expanded[t.id] === t.state || !finishedBranch(t)) && (kids[t.id] || []).length > 0;
   }
 
-  // A Claude reply the user has not seen. Service messages — a decision, a
+  // Whether message m is Claude's reply: a regular one or the report on
+  // carrying out the decision of the plan. Service messages — a decision, a
   // subquestion decision, a list of subquestions — repeat what is already
-  // visible on the page and do not count as new.
+  // visible on the page.
+  function isReply(m) {
+    return m.author === "claude" && (!m.kind || m.kind === "applied" || m.kind === "notApplied");
+  }
+
+  // A Claude reply the user has not seen.
   function unseen(m) {
-    return m.author === "claude" && !m.kind && !seen[m.id];
+    return isReply(m) && !seen[m.id];
   }
 
   // New replies of topic t; a closed topic has none: the question is closed without a decision.
@@ -1102,9 +1229,31 @@
     return unansweredAfter(tid)[0] || null;
   }
 
-  // A resolved or closed topic is opened again, whatever the state of its parent.
+  // A resolved or closed topic is opened again, whatever the state of its
+  // parent; an applied one is not: its decision is carried out.
   function canReopen(t) {
     return t.state === "resolved" || t.state === "closed";
+  }
+
+  // An applied or closed topic is deleted together with its subquestions,
+  // when they are all applied or closed too at any depth.
+  function canDelete(t) {
+    return (t.state === "applied" || t.state === "closed") && (kids[t.id] || []).every(canDelete);
+  }
+
+  // The topics "Clean up" deletes: every applied or closed topic whose
+  // subquestions at any depth are all applied or closed too, together with
+  // them, whatever the state of its parent.
+  function doneGone() {
+    var out = [];
+    (function walk(list, inside) {
+      (list || []).forEach(function (t) {
+        var take = inside || canDelete(t);
+        if (take) out.push(t);
+        walk(kids[t.id], take);
+      });
+    })(kids[""], false);
+    return out;
   }
 
   // ---- drafts
@@ -1236,11 +1385,13 @@
     var who = make("div", "lc-who", !claude ? (kind === "resolve" ? "Your decision" : "You") :
       kind === "decision" ? "Decision" :
       kind === "subdecision" ? "Subquestion decision" :
-      kind === "branch" ? "Subquestions" : "Claude");
+      kind === "branch" ? "Subquestions" :
+      kind === "applied" ? "Applied" :
+      kind === "notApplied" ? "Not applied" : "Claude");
     if (m.revoked) who.appendChild(make("span", "lc-revoked-mark", "revoked"));
     if (m.applied) who.appendChild(make("span", "lc-revoked-mark", "applied"));
     if (m.carryOut) who.appendChild(make("span", "lc-revoked-mark", "carry out now"));
-    if (claude && !kind && t.state !== "closed" && (unseen(m) || fresh[m.id]))
+    if (isReply(m) && t.state !== "closed" && (unseen(m) || fresh[m.id]))
       who.appendChild(make("span", "lc-new", "new"));
     el.appendChild(who);
     var lines = !inline && m === t.messages[0] ? linesEl(t) : null;
@@ -1294,8 +1445,24 @@
     }
     row.appendChild(split);
     if (canResolve(t)) {
-      var res = row.appendChild(button("Resolve", "resolve", "lc-resolve"));
-      res.title = "Claude phrases the decision from the typed text, or from the discussion";
+      // The arrow of the "Resolve" menu: "Resolve and apply".
+      var rsplit = row.appendChild(make("div", "lc-split lc-split-resolve"));
+      var res = rsplit.appendChild(button("Resolve", "resolve", "lc-resolve"));
+      res.title = "Claude phrases the decision from the typed text, or from the discussion" +
+        (st.autoApply && st.autoApplyEach ? ", and carries it out right away: auto-apply of each decision is on" : "");
+      var rmore = rsplit.appendChild(button("▾", "resolve-menu", "lc-resolve lc-split-more"));
+      rmore.title = "Resolve and apply right away";
+      if (replyMenu === "resolve:" + t.id) {
+        var rmenu = make("div", "lc-menu");
+        var now = rmenu.appendChild(button("Resolve and apply", "resolve-now", "lc-menu-item"));
+        now.appendChild(make("span", "lc-menu-hint",
+          "Claude records the decision and carries it out right away, without waiting for “Apply resolved” and the other questions; the resolved subquestions of the topic go with it"));
+        rsplit.appendChild(rmenu);
+      }
+    } else if (t.resolveRequested) {
+      // In place of Resolve: a press by mistake is cancelled right away.
+      var undo = row.appendChild(button("Cancel Resolve", "unresolve", "lc-unresolve"));
+      undo.title = "Cancels Resolve before Claude records the decision: the topic stays open, and the typed decision returns to the field";
     }
     if (canResolve(t)) {
       var close = row.appendChild(button("Close", "close", "lc-close"));
@@ -1307,18 +1474,28 @@
     return box;
   }
 
-  // Under a resolved or closed topic: the "Reopen" button.
-  function reopenEl(t) {
-    if (!canReopen(t)) return null;
+  // Under a resolved, applied or closed topic: the "Reopen" button of a
+  // resolved or closed one and the "Delete" button of an applied or closed
+  // one, unavailable while it has subquestions that are neither applied
+  // nor closed.
+  function doneEl(t) {
+    if (t.state === "open") return null;
     var row = make("div", "lc-actions lc-replybox");
-    row.appendChild(button("Reopen", "reopen", "lc-reopen"));
+    if (canReopen(t)) row.appendChild(button("Reopen", "reopen", "lc-reopen"));
+    if (t.state === "applied" || t.state === "closed") {
+      var del = row.appendChild(button("Delete", "delete-topic", "lc-delete"));
+      del.disabled = !canDelete(t);
+      del.title = del.disabled ? "Subquestions that are neither applied nor closed: the question is deleted after them" :
+        "Deletes the question" + ((kids[t.id] || []).length ? " with its subquestions" : "") + " from the discussion";
+    }
     return row;
   }
 
   // Badges of a tree row. The discussion is not shown in the tree, so new
   // replies of the topic itself are always marked, and of subquestions while
-  // they are hidden.
-  function badges(row, t, collapsed) {
+  // they are hidden. A row that can be deleted has the "Delete" button,
+  // except in the tree of all questions (whole).
+  function badges(row, t, collapsed, whole) {
     var s = status(t);
     if (s[1]) row.appendChild(make("span", "lc-badge lc-b-" + s[0], s[1]));
     var all = kids[t.id] || [];
@@ -1329,6 +1506,10 @@
     var fresh = collapsed ? unseenIn(t) : unseenOf(t).length;
     if (fresh) row.appendChild(make("span", "lc-new", "new"));
     if (t.state === "open" && drafts["reply:" + t.id]) row.appendChild(make("span", "lc-badge lc-b-draft", "draft"));
+    if (!whole && canDelete(t)) {
+      var del = row.appendChild(button("Delete", "delete-topic", "lc-small lc-row-delete"));
+      del.title = "Deletes the question" + ((kids[t.id] || []).length ? " with its subquestions" : "") + " from the discussion";
+    }
   }
 
   // A topic in the tree: a row with the question; the arrow expands the rows
@@ -1355,7 +1536,7 @@
     var a = link(titleOf(t), t.id, "lc-title");
     a.title = titleOf(t);
     row.appendChild(a);
-    badges(row, t, !open);
+    badges(row, t, !open, all);
     li.appendChild(row);
     if (open) {
       var ol = make("ol", "lc-tree");
@@ -1435,8 +1616,8 @@
       }
       b.appendChild(replyEl(t, inline));
     }
-    var reopen = reopenEl(t);
-    if (reopen) b.appendChild(reopen);
+    var done = doneEl(t);
+    if (done) b.appendChild(done);
     return b;
   }
 
@@ -1561,6 +1742,8 @@
       review.title = "Git change review: staging and questions on lines";
       acts.appendChild(review);
       acts.appendChild(applyEl());
+      var del = deleteDoneEl();
+      if (del) acts.appendChild(del);
       // Only a connected session has Claude's wait that gets the outcome.
       if (st.connected) {
         var stop = button("Stop discussion", "stop-session", "lc-stop");
@@ -1592,22 +1775,25 @@
   }
 
   // The "Plan of accepted decisions" block under the tree: decisions of the
-  // resolved topics of finished branches as numbered items in tree order,
-  // each with a "↗" link to its question. Decisions of subquestions are
-  // subitems of their question's decision; for an unresolved question they
-  // rise to its level.
+  // resolved and applied topics of finished branches as numbered items in
+  // tree order, each with a "↗" link to its question; an applied item and an
+  // item being applied have the badge of their state. Decisions of
+  // subquestions are subitems of their question's decision; for a question
+  // without a decision they rise to its level.
   function planEl() {
     function steps(parent) {
       var ol = make("ol", "lc-plan");
       (kids[parent] || []).forEach(function (t) {
         if (!parent && !finishedBranch(t)) return;
         var sub = steps(t.id);
-        if (t.state !== "resolved") {
+        if (t.state !== "resolved" && t.state !== "applied") {
           while (sub.firstChild) ol.appendChild(sub.firstChild);
           return;
         }
-        var li = make("li");
+        var li = make("li", t.state === "applied" ? "lc-plan-done" : "");
         li.appendChild(md(t.decision, "lc-inline"));
+        var s = status(t);
+        if (s[0] !== "resolved") li.appendChild(make("span", "lc-badge lc-b-" + s[0], s[1]));
         var src = link("↗", t.id, "lc-src");
         src.title = "Question: " + titleOf(t);
         li.appendChild(src);
@@ -1624,10 +1810,12 @@
     return box;
   }
 
-  // The number of resolved topics of finished branches.
+  // The number of resolved topics of finished branches that are not in a
+  // plan of "Apply resolved" yet.
   function resolvedCount() {
     function count(t) {
-      return (t.state === "resolved" ? 1 : 0) + (kids[t.id] || []).reduce(function (n, k) { return n + count(k); }, 0);
+      return (t.state === "resolved" && !t.applying ? 1 : 0) +
+        (kids[t.id] || []).reduce(function (n, k) { return n + count(k); }, 0);
     }
     return (kids[""] || []).filter(finishedBranch).reduce(function (n, t) { return n + count(t); }, 0);
   }
@@ -1636,24 +1824,39 @@
     return st.topics.filter(function (t) { return t.state === "open"; }).length;
   }
 
+  // The "Clean up" button, if there are applied or closed questions to
+  // delete (see doneGone); the number is how many questions it deletes.
+  function deleteDoneEl() {
+    var n = doneGone().length;
+    if (!n) return null;
+    var b = button("Clean up (" + n + ")", "delete-done", "lc-delete");
+    b.title = "Deletes the applied and closed questions whose subquestions are all applied or closed too, together with them";
+    return b;
+  }
+
   // The "Apply resolved" button, available when at least one question of a
-  // finished branch is resolved, and the arrow of its menu: turn on auto-apply — the resolved
-  // ones apply by themselves as soon as no open questions are left — for good
-  // or for one time, or cancel it. Auto-apply belongs to the whole session, and
-  // the choice, except the one for one time, also becomes the auto-apply of new
-  // sessions. While auto-apply waits, a badge with the number of open questions
-  // stands next to it.
+  // finished branch is resolved and not in a plan yet, and the arrow of its
+  // menu: turn on auto-apply — the resolved ones apply by themselves as soon
+  // as no open questions are left, for good or for one time, or each decision
+  // applies as soon as it is recorded — or cancel it. Auto-apply belongs to
+  // the whole session, and the choice, except the one for one time, also
+  // becomes the auto-apply of new sessions. While auto-apply waits, a badge
+  // stands next to it, with the number of open questions when they wait.
   function applyEl() {
     var box = make("div", "lc-split");
     var b = button("Apply resolved", "apply-session", "primary");
     var n = resolvedCount();
     b.disabled = !n;
-    b.title = n ? "Claude will carry out the plan from the branches without open questions; these branches leave the list"
-      : "No resolved questions in branches without open ones";
+    b.title = n ? "Claude will carry out the plan from the branches without open questions and mark each question applied"
+      : "No resolved questions to apply in branches without open ones";
     var more = button("▾", "apply-menu", "primary lc-split-more");
     more.title = "Auto-apply";
     var open = openCount();
-    if (st.autoApply) {
+    if (st.autoApply && st.autoApplyEach) {
+      var each = make("span", "lc-badge lc-b-queued", "applies each right away");
+      each.title = "Each decision goes to Claude for execution as soon as it is recorded, without waiting for the other questions";
+      box.appendChild(each);
+    } else if (st.autoApply) {
       var mark = make("span", "lc-badge lc-b-queued", (st.autoApplyOnce ? "applies once" : "applies by itself") + " · open: " + open);
       mark.title = "The resolved ones apply " + (st.autoApplyOnce ? "once " : "") + "when no open questions are left";
       box.appendChild(mark);
@@ -1661,22 +1864,25 @@
     box.appendChild(b);
     box.appendChild(more);
     if (applyMenu) {
+      // The modes go from the narrowest: one time, each decision, all of them.
       var menu = make("div", "lc-menu");
-      var item = st.autoApply ? button("Cancel auto-apply", "auto-apply-off", "lc-menu-item") :
-        button("Apply when all questions are resolved", "auto-apply-on", "lc-menu-item");
-      item.appendChild(make("span", "lc-menu-hint", st.autoApply ?
-        "The resolved ones stay in the discussion until “Apply resolved” is pressed" +
-        (st.autoApplyOnce ? "" : "; new sessions start without auto-apply") :
-        (!open && n ? "No open questions: apply right away" :
-          "The resolved ones go to Claude for execution as soon as no open questions are left") +
-        "; new sessions start with auto-apply"));
-      menu.appendChild(item);
-      if (!st.autoApply) {
-        var once = button("Apply resolved once", "auto-apply-once", "lc-menu-item");
+      if (st.autoApply) {
+        var off = menu.appendChild(button("Cancel auto-apply", "auto-apply-off", "lc-menu-item"));
+        off.appendChild(make("span", "lc-menu-hint", "The resolved ones stay in the discussion until “Apply resolved” is pressed" +
+          (st.autoApplyOnce ? "" : "; new sessions start without auto-apply")));
+      } else {
+        var once = menu.appendChild(button("Apply resolved once", "auto-apply-once", "lc-menu-item"));
         once.appendChild(make("span", "lc-menu-hint", (!open && n ? "No open questions: apply right away" :
           "The resolved ones go to Claude for execution one time, as soon as no open questions are left") +
           "; new sessions start as before"));
-        menu.appendChild(once);
+        var waiting = st.topics.filter(function (t) { return t.state === "resolved" && !t.applying; }).length;
+        var every = menu.appendChild(button("Apply each as soon as resolved", "auto-apply-each", "lc-menu-item"));
+        every.appendChild(make("span", "lc-menu-hint", (waiting ? "The resolved ones go to Claude right away, and then each" : "Each") +
+          " decision goes to Claude for execution as soon as it is recorded, without waiting for the other questions; new sessions start with it"));
+        var all = menu.appendChild(button("Apply when all questions are resolved", "auto-apply-on", "lc-menu-item"));
+        all.appendChild(make("span", "lc-menu-hint", (!open && n ? "No open questions: apply right away" :
+          "The resolved ones go to Claude for execution as soon as no open questions are left") +
+          "; new sessions start with auto-apply"));
       }
       box.appendChild(menu);
     }
@@ -1743,7 +1949,7 @@
     }
     var a = document.activeElement;
     if (!autoOpen || a && a.tagName === "TEXTAREA" && app.contains(a) && a.value.trim()) return false;
-    location.href = "/" + SID + "/" + next.id;
+    go("/" + SID + "/" + next.id);
     return true;
   }
 
@@ -1763,8 +1969,8 @@
   function topicEl() {
     var t = byId[TOPIC];
     if (!t) {
-      // The question left the discussion: applied with the resolved ones or deleted.
-      var msg = make("p", "lc-hint", "This question is not in the discussion: the resolved ones were applied or the question was deleted. ");
+      // The question left the discussion: it was deleted.
+      var msg = make("p", "lc-hint", "This question is not in the discussion: it was deleted. ");
       var home = make("a", "", "To the session page");
       home.href = "/" + SID;
       msg.appendChild(home);
@@ -2234,7 +2440,8 @@
           if (news) renderStatus();
           if (!was) render();
         }
-        setTimeout(poll, 30);
+        wake();
+        later(poll, 30);
       }, function (e) {
         online = false;
         if (st) render();
@@ -2251,7 +2458,7 @@
 
   function request(url, obj) {
     // keepalive: the request reaches the server even if the page is left right away.
-    return fetch(url, {
+    return track(fetch(url, {
       method: "POST", cache: "no-store", keepalive: true, headers: { "Content-Type": "application/json" },
       body: JSON.stringify(obj || {})
     }).then(function (r) {
@@ -2259,7 +2466,7 @@
         if (!r.ok) throw new Error(d.error || "HTTP " + r.status);
         return d;
       });
-    });
+    }));
   }
 
   function failed(e) {
@@ -2405,21 +2612,70 @@
         }).then(function () { toast("Claude will apply it right away and answer in the topic"); }, failed);
         break;
       case "resolve":
+        resolvePressed = Date.now();
         send(app.querySelector('textarea[data-key="reply:' + tid + '"]'), "/topics/" + tid + "/resolve", function (text) {
           return (text ? "Claude will record your decision" : "Claude will record the decision") + " and resolve the topic";
         }, true);
         break;
+      case "resolve-menu":
+        replyMenu = replyMenu === "resolve:" + tid ? null : "resolve:" + tid;
+        applyMenu = false;
+        treeMenu = false;
+        render();
+        break;
+      case "resolve-now":
+        closeMenus();
+        resolvePressed = Date.now();
+        send(app.querySelector('textarea[data-key="reply:' + tid + '"]'), "/topics/" + tid + "/resolve", function (text) {
+          return (text ? "Claude will record your decision" : "Claude will record the decision") + " and carry it out right away";
+        }, true, { apply: true });
+        break;
+      case "unresolve":
+        if (Date.now() - resolvePressed < 600) return;
+        post("/topics/" + tid + "/unresolve").then(function (r) {
+          // The decision of the request returns to the field with the focus, before the text typed since.
+          if (r.text) {
+            var key = "reply:" + tid, d = loadJson(DRAFTS_KEY, {})[key];
+            setDraft(key, r.text + (d ? "\n\n" + d.text : ""));
+            focusKey = key;
+            render();
+          }
+          toast("Resolve cancelled: the topic stays open");
+        }, failed);
+        break;
       case "reopen":
         var was = t.state;
         if (!window.confirm("Reopen the question “" + titleOf(t) + "”? The topic opens again" +
-          (was === "resolved" ? ", and Claude removes the decision from memory." : ", and Claude continues its discussion."))) return;
+          (was === "resolved" ? ", and Claude removes the decision from memory." : ", and Claude continues its discussion.") +
+          (t.applying ? " The decision leaves the plan of “Apply resolved”: Claude stops carrying it out, and what is already done stays." : ""))) return;
         post("/topics/" + tid + "/reopen").then(function () {
           toast(was === "resolved" ? "Decision revoked: the topic is open again" : "Reopened: the topic is open again");
         }, failed);
         break;
+      case "delete-topic":
+        if (!window.confirm("Delete the question “" + titleOf(t) + "”" + ((kids[tid] || []).length ? " with its subquestions" : "") +
+          "? Its discussion is deleted from the server.")) return;
+        // From the page of the deleted question — one level up.
+        var up = upHref();
+        post("/topics/" + tid + "/delete").then(function (r) {
+          toast(r.deleted.length > 1 ? "Deleted questions: " + r.deleted.length : "Question deleted");
+          if (TOPIC && r.deleted.indexOf(TOPIC) >= 0) go(up);
+        }, failed);
+        break;
+      case "delete-done":
+        var doomed = doneGone();
+        var applied = doomed.filter(function (x) { return x.state === "applied"; }).length;
+        var closed = doomed.length - applied;
+        if (!window.confirm("Delete the " + [applied ? "applied (" + applied + ")" : "", closed ? "closed (" + closed + ")" : ""]
+          .filter(Boolean).join(" and ") + " questions? Their discussions are deleted from the server. " +
+          "Questions with subquestions that are neither applied nor closed stay.")) return;
+        request("/api/sessions/" + encodeURIComponent(SID) + "/delete-done").then(function (r) {
+          toast("Deleted questions: " + r.deleted.length);
+        }, failed);
+        break;
       case "apply-session":
         var n = resolvedCount();
-        if (!window.confirm("Apply resolved? Claude gets the plan from the decisions (" + n + ") of the branches without open questions and carries it out. These branches leave the list, branches with open questions stay.")) return;
+        if (!window.confirm("Apply resolved? Claude gets the plan from the decisions (" + n + ") of the branches without open questions and carries it out. The questions stay in the list: Claude marks each one applied with a report of what was done. Branches with open questions wait.")) return;
         request("/api/sessions/" + encodeURIComponent(SID) + "/apply").then(function (r) {
           toast(r.listening ? "The plan went to Claude for execution" : "The plan waits for Claude: it will be carried out when Claude returns to the discussion");
         }, failed);
@@ -2431,12 +2687,15 @@
         break;
       case "auto-apply-on":
       case "auto-apply-once":
+      case "auto-apply-each":
       case "auto-apply-off":
-        var once = name === "auto-apply-once", armed = st.autoApplyOnce;
+        var once = name === "auto-apply-once", every = name === "auto-apply-each", armed = st.autoApplyOnce;
         applyMenu = false;
         render();
-        request("/api/sessions/" + encodeURIComponent(SID) + "/auto-apply", { on: name !== "auto-apply-off", once: once }).then(function (r) {
-          toast(r.applied ? "No open questions: the resolved ones were applied, the plan went to Claude" :
+        request("/api/sessions/" + encodeURIComponent(SID) + "/auto-apply", { on: name !== "auto-apply-off", once: once, each: every }).then(function (r) {
+          toast(every ? (r.applied ? "The resolved ones went to Claude for execution, and each next decision applies right away" :
+            "Each decision will apply as soon as it is recorded") + "; new sessions start with it" :
+            r.applied ? "No open questions: the resolved ones were applied, the plan went to Claude" :
             once ? "The resolved ones will apply once when all questions are resolved" :
             r.autoApply ? "The resolved ones will apply when all questions are resolved; new sessions start with auto-apply" :
             armed ? "Auto-apply cancelled" : "Auto-apply cancelled; new sessions start without it");
@@ -2463,7 +2722,7 @@
   document.addEventListener("click", function (e) {
     var t = e.target;
     if (!t.closest) return;
-    if (!t.closest(".lc-menu, [data-act=apply-menu], [data-act=reply-menu], [data-act=ask-menu], [data-act=tree-menu]")) closeMenus();
+    if (!t.closest(".lc-menu, [data-act=apply-menu], [data-act=reply-menu], [data-act=resolve-menu], [data-act=ask-menu], [data-act=tree-menu]")) closeMenus();
     // Before links: the button of an image inside a link does not open the link.
     var full = t.closest("[data-act=full]");
     if (full && app.contains(full)) {
@@ -2479,14 +2738,23 @@
     }
     var dr = t.closest("a[data-draft]");
     if (dr) markFocus(dr.getAttribute("data-draft"));
-    if (t.closest("a")) return;
+    var a = t.closest("a");
+    if (a) {
+      // A link to another page in this tab leaves the page.
+      if (a.href && !a.target && e.button === 0 && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey &&
+        a.href.split("#")[0] !== location.href.split("#")[0]) {
+        leaving = a.href;
+        wake();
+      }
+      return;
+    }
     var el = t.closest("[data-act]");
     if (el && app.contains(el)) {
       act(el.getAttribute("data-act"), el, e);
       return;
     }
     var row = t.closest(".lc-row[data-href]");
-    if (row && app.contains(row)) location.href = row.getAttribute("data-href");
+    if (row && app.contains(row)) go(row.getAttribute("data-href"));
   });
 
   // A selection in a message or decision is copied as its Markdown.
@@ -2616,13 +2884,13 @@
 
   document.addEventListener("mouseup", function () {
     pressed = false;
-    setTimeout(checkQuote, 0);
+    later(checkQuote, 0);
   });
 
   var quoteTimer = null;
   document.addEventListener("selectionchange", function () {
-    clearTimeout(quoteTimer);
-    if (!pressed) quoteTimer = setTimeout(checkQuote, 250);
+    cancel(quoteTimer);
+    quoteTimer = pressed ? null : later(checkQuote, 250);
   });
 
   // ---- images pasted into fields: uploaded to the session's images, they go
@@ -2709,7 +2977,7 @@
   // Uploads image file to the session; gives its address.
   function uploadImage(file) {
     if (file.size > IMAGE_MAX) return Promise.reject(new Error("the image is larger than 20 MB"));
-    return new Promise(function (resolve, reject) {
+    return track(new Promise(function (resolve, reject) {
       var r = new FileReader();
       r.onload = function () { resolve(String(r.result).slice(String(r.result).indexOf(",") + 1)); };
       r.onerror = function () { reject(new Error("the image could not be read")); };
@@ -2725,7 +2993,7 @@
         if (!r.ok) throw new Error(d.error || "HTTP " + r.status);
         return d.url;
       });
-    });
+    }));
   }
 
   // Pastes image files into field ta at the cursor, one per line. A
@@ -2830,7 +3098,7 @@
     if (!href) return;
     e.preventDefault();
     if (draft) markFocus(draft.key);
-    location.href = href;
+    go(href);
   });
 
   document.addEventListener("keydown", function (e) {
@@ -2958,6 +3226,7 @@
       draft: function (key) { return drafts[key] || null; }, setDraft: setDraft, uploading: uploading,
       bodyEl: bodyEl, linesText: linesText, patchKids: patchKids, region: region, workOf: workOf, stampOf: stampOf,
       awaitsUser: awaitsUser, closeMenus: closeMenus, menu: function () { return replyMenu; },
+      track: track, later: later, cancel: cancel,
       topics: function () { return st ? st.topics : []; }
     });
   }

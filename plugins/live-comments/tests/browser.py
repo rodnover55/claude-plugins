@@ -9,9 +9,10 @@ LIVE_COMMENTS_FIREFOX.
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
-import time
+import threading
 
 # The keys of WebDriver that are held with others.
 CTRL = "\ue009"
@@ -25,6 +26,7 @@ user_pref("browser.shell.checkDefaultBrowser", false);
 user_pref("browser.aboutwelcome.enabled", false);
 user_pref("datareporting.policy.dataSubmissionEnabled", false);
 user_pref("app.update.enabled", false);
+user_pref("marionette.log.level", "Info");
 """
 
 
@@ -55,22 +57,34 @@ class Firefox:
             f.write(PREFS % self.port)
         self.proc = subprocess.Popen(
             [firefox_path(), "--headless", "--no-remote", "--profile", profile, "--marionette", "about:blank"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, start_new_session=True)
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
         self.sock = None
         self.buf = b""
         self.sent = 0
-        for _ in range(300):
-            try:
-                self.sock = socket.create_connection(("127.0.0.1", self.port), timeout=60)
-                break
-            except OSError:
-                time.sleep(0.1)
-        if not self.sock:
+        # Marionette says in the output of the browser that its port is open.
+        self.ready = threading.Event()
+        self.listening = False
+        self.output = []
+        threading.Thread(target=self.read_output, daemon=True).start()
+        if not self.ready.wait(60) or not self.listening:
             self.close()
-            raise RuntimeError("Firefox did not open its Marionette port")
+            raise RuntimeError("Firefox did not open its Marionette port:\n" + "\n".join(self.output[-20:]))
+        self.sock = socket.create_connection(("127.0.0.1", self.port), timeout=60)
         self.receive()
         self.command("WebDriver:NewSession", {"capabilities": {"alwaysMatch": {"pageLoadStrategy": "eager"}}})
         self.command("WebDriver:SetWindowRect", {"width": 1400, "height": 900})
+
+    def read_output(self):
+        """Reads the output of the browser while it runs: the line of
+        Marionette about its port, or the end of the output, makes the
+        browser ready."""
+        for line in self.proc.stdout:
+            text = line.decode("utf-8", "replace").rstrip()
+            self.output = self.output[-50:] + [text]
+            if not self.ready.is_set() and "Marionette" in text and f"Listening on port {self.port}" in text:
+                self.listening = True
+                self.ready.set()
+        self.ready.set()
 
     def receive(self):
         """Returns the next message of the browser."""
@@ -104,16 +118,15 @@ class Firefox:
         arguments and returns what it returns."""
         return self.command("WebDriver:ExecuteScript", {"script": script, "args": list(args)})
 
-    def wait(self, script, *args, timeout=10):
-        """Waits until script returns a true value and returns it."""
-        end = time.time() + timeout
-        while True:
-            value = self.js(script, *args)
-            if value:
-                return value
-            if time.time() > end:
-                raise AssertionError("no such state of the page in %d seconds: %s" % (timeout, script))
-            time.sleep(0.05)
+    def refresh(self):
+        """Reloads the page; returns when the new page has its DOM."""
+        self.command("WebDriver:Refresh")
+
+    def click_link(self, selector):
+        """Clicks the first element selector, a link to another page;
+        returns when that page has its DOM."""
+        el = self.command("WebDriver:FindElement", {"using": "css selector", "value": selector})
+        self.command("WebDriver:ElementClick", {"id": next(iter(el.values())) if isinstance(el, dict) else el})
 
     def mouse(self, *steps):
         """Moves the mouse: each step is ("move", x, y) in the window,
@@ -155,14 +168,9 @@ class Firefox:
         self.command("WebDriver:ReleaseActions")
 
     def close(self):
-        try:
-            if self.sock:
-                self.sock.settimeout(5)
-                self.command("Marionette:Quit", {"flags": ["eForceQuit"]})
-        except (OSError, RuntimeError, ValueError):
-            pass
-        try:
-            self.proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            os.killpg(self.proc.pid, 9)
-            self.proc.wait()
+        """Stops the browser with all its processes at once: its profile is thrown away."""
+        if self.sock:
+            self.sock.close()
+        os.killpg(self.proc.pid, signal.SIGKILL)
+        self.proc.wait()
+        self.proc.stdout.close()
